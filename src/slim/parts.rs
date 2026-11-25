@@ -281,10 +281,10 @@ fn skills(out: &mut Breakdown, text: &str) {
             continue;
         };
         let file = entry[file_at + 7..].trim_end_matches(')').to_string();
+        // `- name: description`, where plugin skills are named `plugin:skill`.
         let name = entry
-            .split(':')
-            .next()
-            .unwrap_or("")
+            .split_once(": ")
+            .map_or(entry, |(name, _)| name)
             .trim_matches(|c| c == '`' || c == '*' || c == ' ')
             .to_string();
         let full = match file.split_once('/') {

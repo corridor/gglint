@@ -277,7 +277,7 @@ pub fn draw(style: &Style, report: &Report) -> String {
         let more = plugins.len().saturating_sub(3);
         let chars: usize = unused.iter().map(|i| i.chars).sum();
         out += &format!(
-            "\n  {} skills weren't used in {} days, mostly {}{}.\n",
+            "\n  {} skills weren't used in {} days, mostly {}{}.\n  {} lists them.\n",
             unused.len(),
             report.days,
             top.join(", "),
@@ -285,7 +285,8 @@ pub fn draw(style: &Style, report: &Report) -> String {
                 format!(" and {more} more")
             } else {
                 String::new()
-            }
+            },
+            style.bold(&format!("{} --unused", report.command))
         );
         if report.fixable {
             out += &format!(
@@ -299,6 +300,70 @@ pub fn draw(style: &Style, report: &Report) -> String {
                 tokens(chars)
             );
         }
+    }
+    out
+}
+
+/// A skill's name without its plugin, which has its own column: `ai-sdk`, not `vercel:ai-sdk`.
+fn short_name(item: &Item) -> &str {
+    item.name.split_once(':').map_or(&item.name, |(_, skill)| skill)
+}
+
+/// `--unused`: every skill no session used, most expensive first, with its plugin and what it
+/// adds to each request.
+pub fn unused_list(style: &Style, report: &Report) -> String {
+    let mut unused = report.unused_skills();
+    if report.used_in.is_none() {
+        return "No session history found, so unused skills can't be spotted.\n".to_string();
+    }
+    if unused.is_empty() {
+        return format!(
+            "Every skill {} lists was used in the last {} days.\n",
+            report.agent, report.days
+        );
+    }
+    unused.sort_by(|a, b| b.chars.cmp(&a.chars).then(a.name.cmp(&b.name)));
+    let total: usize = unused.iter().map(|i| i.chars).sum();
+    let mut out = format!(
+        "{} skills weren't used in {} days. Together they add {} to every request.\n\n",
+        unused.len(),
+        report.days,
+        style.bold(&format!("{} tokens", tokens(total)))
+    );
+    let plugin = |item: &Item| {
+        let name = item.group.strip_prefix("plugin ").unwrap_or(&item.group).to_string();
+        if name.is_empty() { "-".to_string() } else { name }
+    };
+    let name_width = unused
+        .iter()
+        .map(|i| i.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(5, 40);
+    let plugin_width = unused
+        .iter()
+        .map(|i| plugin(i).chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(6, 28);
+    out += &style.dim(&format!(
+        "  {:<name_width$}  {:<plugin_width$}  {:>7}\n",
+        "Skill", "Plugin", "Tokens"
+    ));
+    for item in unused {
+        let name: String = short_name(item).chars().take(name_width).collect();
+        let from: String = plugin(item).chars().take(plugin_width).collect();
+        out += &format!(
+            "  {name:<name_width$}  {}  {:>7}\n",
+            style.dim(&format!("{from:<plugin_width$}")),
+            tokens(item.chars)
+        );
+    }
+    if report.fixable {
+        out += &format!(
+            "\n{} turns them all off.\n",
+            style.bold(&format!("{} --fix", report.command))
+        );
     }
     out
 }

@@ -48,6 +48,8 @@ Usage:
                                     you type anything: its own prompt and tools, and your skills,
                                     MCP servers and rules files, with what you haven't used in
                                     30 days (`--days N`). Nothing is sent to the model.
+  gglint slim codex --unused        list the skills you haven't used, with what each one adds
+                                    to every request
   gglint slim codex --fix           turn off the skills you haven't used, in Codex's settings,
                                     after showing the measured saving; `--yes` skips the
                                     question, `--restore` turns them back on
@@ -615,7 +617,7 @@ fn slim_command(args: &[String]) -> ExitCode {
     let mut no_color = std::env::var_os("NO_COLOR").is_some();
     let mut save: Option<String> = None;
     let mut overrides: Vec<String> = Vec::new();
-    let (mut fix, mut yes, mut restore) = (false, false, false);
+    let (mut fix, mut yes, mut restore, mut list) = (false, false, false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -628,6 +630,7 @@ fn slim_command(args: &[String]) -> ExitCode {
             },
             "--no-color" => no_color = true,
             "--fix" => fix = true,
+            "--unused" => list = true,
             "--yes" | "-y" => yes = true,
             "--restore" => restore = true,
             "--set" => match args.next() {
@@ -729,6 +732,10 @@ fn slim_command(args: &[String]) -> ExitCode {
         fixable: agent == slim::Agent::Codex,
         advice: !fix,
     };
+    if list {
+        print!("{}", slim::render::unused_list(&style, &report));
+        return ExitCode::SUCCESS;
+    }
     print!("{}", slim::render::draw(&style, &report));
     if !fix {
         return ExitCode::SUCCESS;

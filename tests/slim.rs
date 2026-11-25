@@ -5,7 +5,7 @@ mod common;
 
 use common::TempDir;
 use gglint::slim::parts::{Kind, split};
-use gglint::slim::render::{Report, Style, draw};
+use gglint::slim::render::{Report, Style, draw, unused_list};
 use gglint::slim::usage::count_in;
 use gglint::slim::{Agent, command};
 use serde_json::json;
@@ -16,8 +16,8 @@ fn codex_request() -> serde_json::Value {
         - `r1` = `/home/me/.codex/plugins/cache/openai-curated-remote/vercel/1.0.0/skills`\n\
         ### Available skills\n\
         - imagegen: Make images. (file: r0/imagegen/SKILL.md)\n\
-        - deploy: Deploy to Vercel. (file: r1/deploy/SKILL.md)\n\
-        - logs: Read Vercel logs. (file: r1/logs/SKILL.md)\n\
+        - vercel:deploy: Deploy to Vercel. (file: r1/deploy/SKILL.md)\n\
+        - vercel:logs: Read Vercel logs: build and runtime. (file: r1/logs/SKILL.md)\n\
         </skills_instructions>";
     json!({
         "model": "gpt-6",
@@ -65,8 +65,8 @@ fn a_codex_request_is_split_into_its_parts_and_owners() {
         skills,
         [
             ("imagegen", "built in", "imagegen/SKILL.md"),
-            ("deploy", "plugin vercel", "deploy/SKILL.md"),
-            ("logs", "plugin vercel", "logs/SKILL.md"),
+            ("vercel:deploy", "plugin vercel", "deploy/SKILL.md"),
+            ("vercel:logs", "plugin vercel", "logs/SKILL.md"),
         ]
     );
     let servers: Vec<&str> = parts
@@ -149,8 +149,8 @@ fn only_tool_calls_count_as_use() {
         .map(|i| i.name.as_str())
         .zip(usage.used_in.iter().copied())
         .collect();
-    assert!(used.contains(&("deploy", 2)), "{used:?}");
-    assert!(used.contains(&("logs", 0)), "{used:?}");
+    assert!(used.contains(&("vercel:deploy", 2)), "{used:?}");
+    assert!(used.contains(&("vercel:logs", 0)), "{used:?}");
     assert!(used.contains(&("imagegen", 0)), "{used:?}");
     assert!(used.contains(&("github", 1)), "{used:?}");
     assert!(used.contains(&("linear", 0)), "{used:?}");
@@ -159,7 +159,11 @@ fn only_tool_calls_count_as_use() {
 #[test]
 fn the_report_is_a_sentence_a_bar_a_few_rows_and_what_to_do() {
     let parts = split(&codex_request());
-    let used_in: Vec<usize> = parts.items.iter().map(|i| usize::from(i.name == "deploy")).collect();
+    let used_in: Vec<usize> = parts
+        .items
+        .iter()
+        .map(|i| usize::from(i.name == "vercel:deploy"))
+        .collect();
     let report = Report {
         agent: "Codex",
         command: "gglint slim codex",
@@ -375,4 +379,60 @@ fn after_a_fix_the_bar_shrinks_and_shows_what_was_saved() {
     assert!((35..=37).contains(&saved), "{bar}");
     assert!(bar.ends_with('-') && !bar.starts_with('-'), "{bar}");
     assert!(text.contains("- Saved"), "{text}");
+}
+
+#[test]
+fn unused_lists_each_unused_skill_with_its_plugin_and_cost() {
+    let parts = split(&codex_request());
+    let used_in: Vec<usize> = parts
+        .items
+        .iter()
+        .map(|i| usize::from(i.name == "vercel:deploy"))
+        .collect();
+    let report = Report {
+        agent: "Codex",
+        command: "gglint slim codex",
+        breakdown: &parts,
+        used_in: Some(&used_in),
+        days: 30,
+        window: None,
+        baseline: None,
+        fixable: true,
+        advice: true,
+    };
+    let text = unused_list(
+        &Style {
+            color: false,
+            width: 80,
+        },
+        &report,
+    );
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[0].starts_with("2 skills weren't used in 30 days. Together they add "),
+        "{text}"
+    );
+    assert_eq!(
+        lines[2].split_whitespace().collect::<Vec<_>>(),
+        ["Skill", "Plugin", "Tokens"]
+    );
+    // Most expensive first, named without the plugin, which has its own column.
+    let rows: Vec<Vec<&str>> = lines[3..5].iter().map(|l| l.split_whitespace().collect()).collect();
+    assert_eq!(rows[0][..3], ["logs", "vercel", "19"], "{text}");
+    assert_eq!(rows[1][..3], ["imagegen", "built", "in"], "{text}");
+    assert!(
+        text.ends_with("gglint slim codex --fix turns them all off.\n"),
+        "{text}"
+    );
+    // The report points to the list.
+    assert!(
+        draw(
+            &Style {
+                color: false,
+                width: 80
+            },
+            &report
+        )
+        .contains("\n  gglint slim codex --unused lists them.\n")
+    );
 }
