@@ -79,7 +79,10 @@ fn record_path(home: &Path) -> PathBuf {
 
 /// Turns `paths` off in `config`. Returns how many entries changed and where the copy of the
 /// file from before is.
-pub fn apply(config: &Path, home: &Path, paths: &[&str]) -> Result<(usize, PathBuf), String> {
+///
+/// `baseline` is how many characters went out before your prompt beforehand; the first one is
+/// kept, so later runs can show what every fix together saved.
+pub fn apply(config: &Path, home: &Path, paths: &[&str], baseline: usize) -> Result<(usize, PathBuf), String> {
     let before = std::fs::read(config).unwrap_or_default();
     let mut doc = read(config)?;
     let skills = doc.entry("skills").or_insert(toml_edit::table());
@@ -134,6 +137,9 @@ pub fn apply(config: &Path, home: &Path, paths: &[&str]) -> Result<(usize, PathB
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_else(|| json!({ "added": [], "changed": [] }));
     kept["config"] = json!(config.display().to_string());
+    if kept.get("baseline").is_none() {
+        kept["baseline"] = json!(baseline);
+    }
     for path in added {
         kept["added"].as_array_mut().unwrap().push(path);
     }
@@ -143,6 +149,13 @@ pub fn apply(config: &Path, home: &Path, paths: &[&str]) -> Result<(usize, PathB
     std::fs::write(&record, serde_json::to_string_pretty(&kept).unwrap())
         .map_err(|e| format!("can't write {}: {e}", record.display()))?;
     Ok((count, backup))
+}
+
+/// How many characters went out before your prompt before the first `--fix`, while its
+/// changes are in place.
+pub fn baseline(home: &Path) -> Option<usize> {
+    let kept: Value = serde_json::from_slice(&std::fs::read(record_path(home)).ok()?).ok()?;
+    kept.get("baseline")?.as_u64().map(|n| n as usize)
 }
 
 /// Undoes every `--fix`: removes the entries it added and puts back the ones it changed.

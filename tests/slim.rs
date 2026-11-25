@@ -167,6 +167,8 @@ fn the_report_shows_the_parts_and_what_could_be_saved() {
         used_in: Some(&used_in),
         sessions: 3,
         days: 30,
+        window: None,
+        baseline: None,
     };
     let text = draw(
         &Style {
@@ -271,7 +273,8 @@ fn fix_turns_skills_off_and_restore_puts_the_file_back() {
         r#"skills.config=[{path="/s/keep/SKILL.md",enabled=false},{path="/s/mine/SKILL.md",enabled=false},{path="/s/new/SKILL.md",enabled=false}]"#
     );
 
-    let (changed, backup) = apply(&config, &home, &["/s/mine/SKILL.md", "/s/new/SKILL.md"]).unwrap();
+    let (changed, backup) = apply(&config, &home, &["/s/mine/SKILL.md", "/s/new/SKILL.md"], 1000).unwrap();
+    assert_eq!(gglint::slim::fix::baseline(&home), Some(1000));
     assert_eq!(changed, 2);
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
     let fixed = std::fs::read_to_string(&config).unwrap();
@@ -289,7 +292,7 @@ fn fix_turns_skills_off_and_restore_puts_the_file_back() {
     );
     // Again, nothing more to change.
     assert_eq!(
-        apply(&config, &home, &["/s/mine/SKILL.md", "/s/new/SKILL.md"])
+        apply(&config, &home, &["/s/mine/SKILL.md", "/s/new/SKILL.md"], 500)
             .unwrap()
             .0,
         0
@@ -298,6 +301,50 @@ fn fix_turns_skills_off_and_restore_puts_the_file_back() {
     assert_eq!(restore(&config, &home).unwrap(), 2);
     assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
     assert_eq!(restore(&config, &home).unwrap(), 0);
+    assert_eq!(gglint::slim::fix::baseline(&home), None);
+}
+
+/// After a fix the bars keep their scale: the request is a shorter coloured run, with what was
+/// saved drawn next to it, not the smaller request stretched over the whole width.
+#[test]
+fn after_a_fix_the_bars_shrink_and_show_what_was_saved() {
+    let parts = split(&codex_request());
+    let now = parts.total() - parts.size(Kind::Prompt);
+    let report = Report {
+        agent: "Codex",
+        bytes: 4096,
+        breakdown: &parts,
+        used_in: None,
+        sessions: 0,
+        days: 30,
+        window: Some(now * 2), // in tokens, so 8 times the request in characters
+        baseline: Some(now * 2),
+    };
+    let text = draw(
+        &Style {
+            color: false,
+            width: 84,
+        },
+        &report,
+    );
+    let bars: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("  ") && !l.trim().is_empty() && l.trim().chars().all(|c| "smrPTE.HYx-".contains(c)))
+        .collect();
+    assert_eq!(bars.len(), 2, "{text}");
+    let count = |bar: &str, c: char| bar.chars().filter(|&x| x == c).count();
+    // The context window: used, saved, then free, on a scale of the whole window.
+    let window = bars[0].trim();
+    assert_eq!(window.chars().count(), 80);
+    assert!(window.ends_with('-') && window.contains('x'), "{window}");
+    let used = 80 - count(window, 'x') - count(window, '-');
+    assert!((9..=11).contains(&used), "{window}");
+    // Zoomed in, on the size before the fix: half of it is what was saved.
+    let zoom = bars[1].trim();
+    assert_eq!(zoom.chars().count(), 80);
+    assert!((39..=41).contains(&count(zoom, 'x')), "{zoom}");
+    assert!(text.contains("saved by --fix"), "{text}");
+    assert!(text.contains("x Saved by gglint slim --fix"), "{text}");
 }
 
 #[test]
@@ -306,7 +353,7 @@ fn fix_creates_the_settings_when_there_are_none_and_restore_removes_them() {
     let dir = TempDir::new();
     let config = dir.write("codex/config.toml", "model = \"gpt-6\"\n");
     let home = dir.path().join("home");
-    apply(&config, &home, &["/s/a/SKILL.md"]).unwrap();
+    apply(&config, &home, &["/s/a/SKILL.md"], 100).unwrap();
     assert_eq!(
         std::fs::read_to_string(&config).unwrap(),
         "model = \"gpt-6\"\n\n[[skills.config]]\npath = \"/s/a/SKILL.md\"\nenabled = false\n"

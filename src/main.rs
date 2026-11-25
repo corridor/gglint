@@ -731,6 +731,10 @@ fn slim_command(args: &[String]) -> ExitCode {
         used_in: usage.as_ref().map(|u| u.used_in.as_slice()),
         sessions: usage.as_ref().map_or(0, |u| u.sessions),
         days,
+        window: slim::context_window(agent, &body),
+        baseline: (agent == slim::Agent::Codex)
+            .then(|| slim::fix::baseline(&slim::home()))
+            .flatten(),
     };
     print!("{}", slim::render::draw(&style, &report));
     if !fix {
@@ -740,12 +744,20 @@ fn slim_command(args: &[String]) -> ExitCode {
         eprintln!("error: --fix needs Codex's session logs, to know what you use; none were found");
         return ExitCode::FAILURE;
     };
-    slim_fix(dir, &config, &breakdown, &usage.used_in, yes)
+    slim_fix(dir, &config, &report, &usage.used_in, yes, &style)
 }
 
 /// `gglint slim codex --fix`: measures with the unused skills off, shows the saving, asks, and
 /// turns them off in Codex's `config.toml`.
-fn slim_fix(dir: &Path, config: &Path, breakdown: &slim::parts::Breakdown, used_in: &[usize], yes: bool) -> ExitCode {
+fn slim_fix(
+    dir: &Path,
+    config: &Path,
+    report: &slim::render::Report,
+    used_in: &[usize],
+    yes: bool,
+    style: &slim::render::Style,
+) -> ExitCode {
+    let breakdown = report.breakdown;
     use slim::parts::Kind;
     use slim::render::tokens;
     let unused = slim::fix::unused_skills(breakdown, used_in);
@@ -774,6 +786,8 @@ fn slim_fix(dir: &Path, config: &Path, breakdown: &slim::parts::Breakdown, used_
     };
     let overhead = |b: &slim::parts::Breakdown| b.total() - b.size(Kind::Prompt);
     let (was, now) = (overhead(breakdown), overhead(&after));
+    // The size before any fix: an earlier fix's starting point, or this run's.
+    let baseline = report.baseline.unwrap_or(was).max(was);
     let gone = paths.len() as isize
         - (after.items.iter().filter(|i| i.kind == Kind::Skills).count() as isize
             - (breakdown.items.iter().filter(|i| i.kind == Kind::Skills).count() - paths.len()) as isize);
@@ -791,6 +805,13 @@ fn slim_fix(dir: &Path, config: &Path, breakdown: &slim::parts::Breakdown, used_
         }
     }
     groups.sort_by_key(|g| std::cmp::Reverse(g.1));
+    let preview = slim::render::Report {
+        breakdown: &after,
+        baseline: Some(baseline),
+        ..*report
+    };
+    println!("\n  After --fix, measured with the change made for this run only:\n");
+    print!("{}", slim::render::picture(style, &preview));
     println!(
         "\n  --fix turns off {} skills you haven't used, in {}:",
         paths.len(),
@@ -829,7 +850,7 @@ fn slim_fix(dir: &Path, config: &Path, breakdown: &slim::parts::Breakdown, used_
             return ExitCode::SUCCESS;
         }
     }
-    match slim::fix::apply(config, &slim::home(), &paths) {
+    match slim::fix::apply(config, &slim::home(), &paths, baseline) {
         Ok((n, backup)) => {
             println!(
                 "\n  Turned off {n} skill{} in {}.\n  A copy of the file from before is in {}.",

@@ -95,14 +95,27 @@ fn label(kind: Kind, agent: &str) -> String {
     }
 }
 
-fn bar(style: &Style, parts: &[(Kind, usize)], total: usize) -> String {
-    let width = style.width.saturating_sub(4).clamp(20, 100);
-    // Largest remainder, so the cells add up to the width; your prompt always shows.
-    let mut cells: Vec<(Kind, usize, f64)> = parts
+/// A piece of a bar: a kind of part, what `--fix` saved, or space left over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Piece {
+    Part(Kind),
+    Saved,
+    Free,
+}
+
+const SAVED: (u8, u8, u8) = (0x88, 0x87, 0x80);
+const FREE: (u8, u8, u8) = (0x44, 0x44, 0x41);
+
+/// Draws `pieces` on a bar `width` cells wide whose full width is `scale`, so bars drawn on
+/// the same scale can be compared: a smaller request is a shorter coloured run, not the same
+/// run stretched. The pieces must add up to `scale`. Anything used, and your prompt, gets at
+/// least one cell.
+fn bar(style: &Style, pieces: &[(Piece, usize)], scale: usize, width: usize) -> String {
+    let mut cells: Vec<(Piece, usize, f64)> = pieces
         .iter()
-        .map(|&(kind, n)| {
-            let exact = n as f64 * width as f64 / total.max(1) as f64;
-            (kind, exact.floor() as usize, exact - exact.floor())
+        .map(|&(piece, n)| {
+            let exact = n as f64 * width as f64 / scale.max(1) as f64;
+            (piece, exact.floor() as usize, exact - exact.floor())
         })
         .collect();
     let mut left = width.saturating_sub(cells.iter().map(|c| c.1).sum());
@@ -115,23 +128,36 @@ fn bar(style: &Style, parts: &[(Kind, usize)], total: usize) -> String {
         cells[index].1 += 1;
         left -= 1;
     }
-    if let Some(prompt) = cells.iter().position(|c| c.0 == Kind::Prompt && c.1 == 0)
-        && let Some(biggest) = (0..cells.len()).max_by_key(|&i| cells[i].1)
-    {
-        cells[biggest].1 -= 1;
-        cells[prompt].1 = 1;
+    let tiny = |p: Piece| p == Piece::Part(Kind::Prompt);
+    for index in 0..cells.len() {
+        let (piece, n, _) = cells[index];
+        let used: usize = cells
+            .iter()
+            .filter(|c| matches!(c.0, Piece::Part(_)))
+            .map(|c| c.1)
+            .sum();
+        if n == 0
+            && pieces[index].1 > 0
+            && (tiny(piece) || (matches!(piece, Piece::Part(_)) && used == 0))
+            && let Some(biggest) = (0..cells.len()).max_by_key(|&i| cells[i].1)
+        {
+            cells[biggest].1 -= 1;
+            cells[index].1 = 1;
+        }
     }
-    let block = if style.color { "█" } else { "#" };
     cells
         .iter()
-        .map(|&(kind, n, _)| {
-            let run = if style.color {
-                block.repeat(n)
-            } else {
-                // Without colour, each kind gets its own letter, shown in the legend.
-                letter(kind).to_string().repeat(n)
+        .map(|&(piece, n, _)| {
+            let (color, glyph, letter) = match piece {
+                Piece::Part(kind) => (rgb(kind), "█", self::letter(kind)),
+                Piece::Saved => (SAVED, "▒", 'x'),
+                Piece::Free => (FREE, "░", '-'),
             };
-            style.fg(rgb(kind), &run)
+            if style.color {
+                style.fg(color, &glyph.repeat(n))
+            } else {
+                letter.to_string().repeat(n)
+            }
         })
         .collect()
 }
@@ -155,9 +181,21 @@ pub struct Report<'a> {
     pub used_in: Option<&'a [usize]>,
     pub sessions: usize,
     pub days: u64,
+    /// The model's context window, in tokens, when it's known.
+    pub window: Option<usize>,
+    /// Characters sent before your prompt when `--fix` was first run, to show what it saved.
+    pub baseline: Option<usize>,
 }
 
+/// The report: the picture, then the biggest things you control.
 pub fn draw(style: &Style, report: &Report) -> String {
+    let mut out = picture(style, report);
+    out += &controls(style, report);
+    out
+}
+
+/// The heading, the bars and their legend.
+pub fn picture(style: &Style, report: &Report) -> String {
     let b = report.breakdown;
     let total = b.total();
     let mut out = String::new();
@@ -176,12 +214,41 @@ pub fn draw(style: &Style, report: &Report) -> String {
         ))
     );
     let before = total - b.size(Kind::Prompt);
+    let saved = report.baseline.map_or(0, |was| was.saturating_sub(before));
     out += &format!(
         "{} {}\n\n",
         style.bold(&format!("≈ {} tokens", tokens(before))),
         "go out with every request, before you type anything"
     );
-    out += &format!("  {}\n\n", bar(style, &parts, total));
+    let width = style.width.saturating_sub(4).clamp(20, 100);
+    let mut pieces: Vec<(Piece, usize)> = parts.iter().map(|&(k, n)| (Piece::Part(k), n)).collect();
+    if saved > 0 {
+        pieces.push((Piece::Saved, saved));
+    }
+    let key = |text: &str| style.dim(text);
+    if let Some(window) = report.window {
+        // The whole context window: what the request takes, what --fix saved, what's left.
+        let capacity = (window * 4).max(total + saved);
+        let mut whole = pieces.clone();
+        whole.push((Piece::Free, capacity - total - saved));
+        out += &format!("  {}\n", key(&format!("Context window · {} tokens", tokens(capacity))));
+        out += &format!("  {}\n", bar(style, &whole, capacity, width));
+        let mut line = format!("{} before you type ({})", tokens(before), percent(before, capacity));
+        if saved > 0 {
+            line += &format!(" · {} saved by --fix", tokens(saved));
+        }
+        line += &format!(" · {} left for your work", tokens(capacity - total - saved));
+        out += &format!("  {}\n\n", key(&line));
+        out += &format!(
+            "  {}\n",
+            key(&if saved > 0 {
+                format!("Zoomed in, on the {} it took before --fix", tokens(before + saved))
+            } else {
+                format!("Zoomed in, on the {} before your prompt", tokens(before))
+            })
+        );
+    }
+    out += &format!("  {}\n\n", bar(style, &pieces, total + saved, width));
     for &(kind, n) in &parts {
         let owner = if kind == Kind::Prompt {
             String::new()
@@ -212,6 +279,34 @@ pub fn draw(style: &Style, report: &Report) -> String {
         );
     }
 
+    if saved > 0 {
+        let swatch = if style.color {
+            "▒".to_string()
+        } else {
+            "x".to_string()
+        };
+        out += &format!(
+            "  {} {}{:>8}{:>8}   {}\n",
+            style.fg(SAVED, &swatch),
+            pad("Saved by gglint slim --fix", 34),
+            tokens(saved),
+            "",
+            style.dim("undo with --restore")
+        );
+    }
+    out
+}
+
+/// What you control, the biggest items, and what turning off the unused ones would save.
+fn controls(style: &Style, report: &Report) -> String {
+    let b = report.breakdown;
+    let total = b.total();
+    let mut out = String::new();
+    let parts: Vec<(Kind, usize)> = Kind::ORDER
+        .iter()
+        .map(|&k| (k, b.size(k)))
+        .filter(|&(_, n)| n > 0)
+        .collect();
     let yours: usize = parts.iter().filter(|(k, _)| k.yours()).map(|(_, n)| n).sum();
     out += &format!(
         "\n  You control {} of every request.\n",
@@ -243,7 +338,9 @@ pub fn draw(style: &Style, report: &Report) -> String {
             }
         }
         let used_total: usize = groups.values().map(|g| g.2).sum();
-        let mark = if report.used_in.is_some() && used_total * 4 < skills.len() {
+        let mark = if report.used_in.is_some() && used_total == skills.len() {
+            style.fg((0x97, 0xC4, 0x59), "✓")
+        } else if report.used_in.is_some() && used_total * 4 < skills.len() {
             style.fg((0xF0, 0x95, 0x95), "✗")
         } else {
             style.fg((0xFA, 0xC7, 0x75), "!")

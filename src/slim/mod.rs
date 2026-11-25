@@ -437,6 +437,31 @@ pub fn home() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// The context window of the model a request is for, in tokens, as the agent uses it: for
+/// Codex, its model list's `context_window` less the share it keeps back. Claude Code's
+/// models have 200K unless their name says `[1m]`.
+pub fn context_window(agent: Agent, request: &Value) -> Option<usize> {
+    let model = request.get("model")?.as_str()?;
+    match agent {
+        Agent::Claude => Some(if model.contains("[1m]") { 1_000_000 } else { 200_000 }),
+        Agent::Codex => {
+            let cache: Value =
+                serde_json::from_slice(&std::fs::read(codex_home().join("models_cache.json")).ok()?).ok()?;
+            let entry = cache
+                .get("models")?
+                .as_array()?
+                .iter()
+                .find(|m| m.get("slug").and_then(Value::as_str) == Some(model))?;
+            let window = entry.get("context_window")?.as_u64()?;
+            let percent = entry
+                .get("effective_context_window_percent")
+                .and_then(Value::as_u64)
+                .unwrap_or(100);
+            Some((window * percent / 100) as usize)
+        }
+    }
+}
+
 /// The UTC time now, as `2026-11-25T10-36-44`, for file names.
 pub fn stamp() -> String {
     let seconds = std::time::SystemTime::now()
