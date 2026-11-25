@@ -663,25 +663,18 @@ fn slim_command(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
     if (fix || restore) && agent != slim::Agent::Codex {
-        eprintln!("error: --fix and --restore work for Codex so far");
+        eprintln!("error: --fix and --restore only work for Codex so far");
         return ExitCode::FAILURE;
     }
     let config = slim::codex_home().join("config.toml");
     if restore {
         return match slim::fix::restore(&config, &slim::home()) {
             Ok(0) => {
-                println!(
-                    "Nothing to restore: `gglint slim --fix` hasn't changed {}.",
-                    config.display()
-                );
+                println!("Nothing to undo.");
                 ExitCode::SUCCESS
             }
             Ok(n) => {
-                println!(
-                    "Turned {n} skill{} back on in {}.",
-                    if n == 1 { "" } else { "s" },
-                    config.display()
-                );
+                println!("Turned {n} skill{} back on.", if n == 1 { "" } else { "s" });
                 ExitCode::SUCCESS
             }
             Err(error) => {
@@ -695,11 +688,10 @@ fn slim_command(args: &[String]) -> ExitCode {
         eprintln!("error: {path} isn't a directory");
         return ExitCode::FAILURE;
     }
-    eprintln!(
-        "Starting {} once to measure what it sends; nothing reaches the model…",
-        agent.display_name()
-    );
-    let body = match slim::measure_with(agent, dir, &overrides) {
+    let progress = Progress::start(&format!("Measuring {}…", agent.display_name()));
+    let measured = slim::measure_with(agent, dir, &overrides);
+    progress.done();
+    let body = match measured {
         Ok(body) => body,
         Err(error) => {
             eprintln!("error: {error}");
@@ -712,7 +704,6 @@ fn slim_command(args: &[String]) -> ExitCode {
             eprintln!("error: can't write {file}: {error}");
             return ExitCode::FAILURE;
         }
-        eprintln!("Saved the request to {file}.");
     }
     let breakdown = slim::parts::split(&body);
     let home = slim::home();
@@ -724,30 +715,31 @@ fn slim_command(args: &[String]) -> ExitCode {
         color: !no_color && std::io::IsTerminal::is_terminal(&std::io::stdout()),
         width: terminal_width(),
     };
+    let command = format!("gglint slim {}", agent.program());
     let report = slim::render::Report {
         agent: agent.display_name(),
-        bytes: body.to_string().len(),
+        command: &command,
         breakdown: &breakdown,
         used_in: usage.as_ref().map(|u| u.used_in.as_slice()),
-        sessions: usage.as_ref().map_or(0, |u| u.sessions),
         days,
         window: slim::context_window(agent, &body),
         baseline: (agent == slim::Agent::Codex)
-            .then(|| slim::fix::baseline(&slim::home()))
+            .then(|| slim::fix::baseline(&home))
             .flatten(),
+        fixable: agent == slim::Agent::Codex,
+        advice: !fix,
     };
     print!("{}", slim::render::draw(&style, &report));
     if !fix {
         return ExitCode::SUCCESS;
     }
     let Some(usage) = &usage else {
-        eprintln!("error: --fix needs Codex's session logs, to know what you use; none were found");
         return ExitCode::FAILURE;
     };
     slim_fix(dir, &config, &report, &usage.used_in, yes, &style)
 }
 
-/// `gglint slim codex --fix`: measures with the unused skills off, shows the saving, asks, and
+/// `gglint slim codex --fix`: measures with the unused skills off, shows the result, asks, and
 /// turns them off in Codex's `config.toml`.
 fn slim_fix(
     dir: &Path,
@@ -757,12 +749,10 @@ fn slim_fix(
     yes: bool,
     style: &slim::render::Style,
 ) -> ExitCode {
-    let breakdown = report.breakdown;
-    use slim::parts::Kind;
     use slim::render::tokens;
-    let unused = slim::fix::unused_skills(breakdown, used_in);
+    let unused = slim::fix::unused_skills(report.breakdown, used_in);
     if unused.is_empty() {
-        println!("\nNothing to turn off: every skill was used.");
+        println!("\nNothing to turn off.");
         return ExitCode::SUCCESS;
     }
     let paths: Vec<&str> = unused.iter().filter_map(|item| item.path.as_deref()).collect();
@@ -773,96 +763,74 @@ fn slim_fix(
             return ExitCode::FAILURE;
         }
     };
-    eprintln!(
-        "\nMeasuring again with the {} unused skills turned off, for this run only…",
-        paths.len()
-    );
-    let after = match slim::measure_with(slim::Agent::Codex, dir, &[preview]) {
+    let progress = Progress::start("Checking the saving…");
+    let measured = slim::measure_with(slim::Agent::Codex, dir, &[preview]);
+    progress.done();
+    let after = match measured {
         Ok(after) => slim::parts::split(&after),
         Err(error) => {
             eprintln!("error: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let overhead = |b: &slim::parts::Breakdown| b.total() - b.size(Kind::Prompt);
-    let (was, now) = (overhead(breakdown), overhead(&after));
-    // The size before any fix: an earlier fix's starting point, or this run's.
+    let was = report.before();
+    // On the scale of the size before any fix, so the after bar is shorter.
     let baseline = report.baseline.unwrap_or(was).max(was);
-    let gone = paths.len() as isize
-        - (after.items.iter().filter(|i| i.kind == Kind::Skills).count() as isize
-            - (breakdown.items.iter().filter(|i| i.kind == Kind::Skills).count() - paths.len()) as isize);
-
-    let mut groups: Vec<(String, usize)> = Vec::new();
-    for item in &unused {
-        let name = if item.group.is_empty() {
-            "other".to_string()
-        } else {
-            item.group.clone()
-        };
-        match groups.iter_mut().find(|(g, _)| *g == name) {
-            Some((_, n)) => *n += 1,
-            None => groups.push((name, 1)),
-        }
-    }
-    groups.sort_by_key(|g| std::cmp::Reverse(g.1));
-    let preview = slim::render::Report {
+    let after_report = slim::render::Report {
         breakdown: &after,
-        baseline: Some(baseline),
         ..*report
     };
-    println!("\n  After --fix, measured with the change made for this run only:\n");
-    print!("{}", slim::render::picture(style, &preview));
+    let now = after_report.before();
     println!(
-        "\n  --fix turns off {} skills you haven't used, in {}:",
+        "\nWith {} unused skills off: {} → {} tokens ({}%).\n",
         paths.len(),
-        config.display()
-    );
-    for (group, n) in &groups {
-        println!("    {group} · {n} skill{}", if *n == 1 { "" } else { "s" });
-    }
-    let saved = was.saturating_sub(now);
-    println!(
-        "\n  Every request: ≈ {} → {} tokens (−{}, −{:.0}%). Measured, not estimated.",
         tokens(was),
         tokens(now),
-        tokens(saved),
-        saved as f64 * 100.0 / was.max(1) as f64
+        -((was.saturating_sub(now)) as f64 * 100.0 / was.max(1) as f64).round()
     );
-    if gone < paths.len() as isize {
-        println!(
-            "  {} of them were still listed with the setting on; Codex may not honour it for every skill.",
-            paths.len() as isize - gone
-        );
-    }
-    println!("  Nothing is deleted. `gglint slim codex --restore` turns them all back on.");
+    print!("{}", slim::render::chart(style, &after_report, baseline));
 
     if !yes {
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            eprintln!("\nerror: run with --yes to turn them off without being asked");
+            eprintln!("\nerror: add --yes to apply without being asked");
             return ExitCode::FAILURE;
         }
-        print!("\n  Turn them off? [y/N] ");
+        print!("\nTurn them off? Nothing is deleted. [y/N] ");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let mut answer = String::new();
         let _ = std::io::stdin().read_line(&mut answer);
         if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            println!("  Left as it was.");
             return ExitCode::SUCCESS;
         }
     }
     match slim::fix::apply(config, &slim::home(), &paths, baseline) {
-        Ok((n, backup)) => {
-            println!(
-                "\n  Turned off {n} skill{} in {}.\n  A copy of the file from before is in {}.",
-                if n == 1 { "" } else { "s" },
-                config.display(),
-                backup.display()
-            );
+        Ok(_) => {
+            println!("Done. Undo with {} --restore", report.command);
             ExitCode::SUCCESS
         }
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// A one-line note on stderr while something slow runs, erased when it's done. Only in a
+/// terminal; in a script it prints nothing.
+struct Progress(bool);
+
+impl Progress {
+    fn start(text: &str) -> Progress {
+        let on = std::io::IsTerminal::is_terminal(&std::io::stderr());
+        if on {
+            eprint!("\x1b[2m{text}\x1b[0m");
+        }
+        Progress(on)
+    }
+
+    fn done(self) {
+        if self.0 {
+            eprint!("\r\x1b[2K");
         }
     }
 }

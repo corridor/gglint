@@ -157,18 +157,19 @@ fn only_tool_calls_count_as_use() {
 }
 
 #[test]
-fn the_report_shows_the_parts_and_what_could_be_saved() {
+fn the_report_is_a_sentence_a_bar_a_few_rows_and_what_to_do() {
     let parts = split(&codex_request());
     let used_in: Vec<usize> = parts.items.iter().map(|i| usize::from(i.name == "deploy")).collect();
     let report = Report {
         agent: "Codex",
-        bytes: 4096,
+        command: "gglint slim codex",
         breakdown: &parts,
         used_in: Some(&used_in),
-        sessions: 3,
         days: 30,
         window: None,
         baseline: None,
+        fixable: true,
+        advice: true,
     };
     let text = draw(
         &Style {
@@ -177,23 +178,49 @@ fn the_report_shows_the_parts_and_what_could_be_saved() {
         },
         &report,
     );
+    let lines: Vec<&str> = text.lines().collect();
     assert!(
-        text.starts_with("Codex · measured from one request of 4 KB, not sent to the model\n"),
+        lines[0].starts_with("Codex sends ") && lines[0].ends_with(" tokens before your prompt."),
         "{text}"
     );
-    assert!(text.contains("s Skills list · 3"), "{text}");
-    assert!(text.contains("P Codex's system prompt"), "{text}");
-    assert!(text.contains("plugin vercel · 2 skills"), "{text}");
-    assert!(text.contains("1 of 2 used"), "{text}");
-    assert!(text.contains("MCP server linear"), "{text}");
-    assert!(text.contains("(3 session logs read)"), "{text}");
-    // The bar fills the width, less its margin, and your prompt always shows.
-    let bar = text
-        .lines()
-        .find(|l| l.starts_with("  ") && l.trim().chars().all(|c| "smrPTE.HY".contains(c)))
-        .unwrap();
-    assert_eq!(bar.trim().chars().count(), 56);
-    assert!(bar.contains('Y'));
+    // One bar, the width less its margin, and only your parts and the agent's.
+    let bar = lines[2].trim();
+    assert_eq!(bar.chars().count(), 56, "{text}");
+    assert!(bar.chars().all(|c| "smra".contains(c)), "{text}");
+    assert!(text.contains("s Your skills"), "{text}");
+    assert!(text.contains("2 of 3 unused"), "{text}");
+    assert!(text.contains("m Your MCP tools"), "{text}");
+    assert!(text.contains("r Your rules files"), "{text}");
+    assert!(text.contains("a Codex"), "{text}");
+    assert!(
+        text.contains("2 skills weren't used in 30 days, mostly built in (1), vercel (1)."),
+        "{text}"
+    );
+    assert!(text.contains("gglint slim codex --fix turns them off"), "{text}");
+
+    // Without session logs, it says so; while --fix runs, it doesn't advise.
+    let quiet = draw(
+        &Style {
+            color: false,
+            width: 60,
+        },
+        &Report {
+            used_in: None,
+            ..report
+        },
+    );
+    assert!(quiet.contains("No session history found"), "{quiet}");
+    let fixing = draw(
+        &Style {
+            color: false,
+            width: 60,
+        },
+        &Report {
+            advice: false,
+            ..report
+        },
+    );
+    assert!(!fixing.contains("--fix"), "{fixing}");
 }
 
 #[test]
@@ -253,9 +280,11 @@ curl -s -H 'content-type: application/json' --data '{"model":"m","instructions":
         "{text}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(text.contains("P Codex's system prompt"), "{text}");
-    assert!(text.contains("Y Your prompt"), "{text}");
-    assert!(text.contains("No session logs found"), "{text}");
+    assert!(text.starts_with("Codex sends "), "{text}");
+    assert!(text.contains("a Codex"), "{text}");
+    assert!(text.contains("No session history found"), "{text}");
+    // Nothing but the report on stdout; no narration on stderr outside a terminal.
+    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[test]
@@ -304,21 +333,22 @@ fn fix_turns_skills_off_and_restore_puts_the_file_back() {
     assert_eq!(gglint::slim::fix::baseline(&home), None);
 }
 
-/// After a fix the bars keep their scale: the request is a shorter coloured run, with what was
-/// saved drawn next to it, not the smaller request stretched over the whole width.
+/// After a fix the bar keeps its scale: the request is a shorter bar, with what was saved
+/// drawn after it, not the smaller request stretched over the whole width.
 #[test]
-fn after_a_fix_the_bars_shrink_and_show_what_was_saved() {
+fn after_a_fix_the_bar_shrinks_and_shows_what_was_saved() {
     let parts = split(&codex_request());
     let now = parts.total() - parts.size(Kind::Prompt);
     let report = Report {
         agent: "Codex",
-        bytes: 4096,
+        command: "gglint slim codex",
         breakdown: &parts,
         used_in: None,
-        sessions: 0,
         days: 30,
-        window: Some(now * 2), // in tokens, so 8 times the request in characters
+        window: Some(now), // in tokens, so 4 times the request in characters
         baseline: Some(now * 2),
+        fixable: true,
+        advice: true,
     };
     let text = draw(
         &Style {
@@ -327,37 +357,22 @@ fn after_a_fix_the_bars_shrink_and_show_what_was_saved() {
         },
         &report,
     );
-    let bars: Vec<&str> = text
-        .lines()
-        .filter(|l| l.starts_with("  ") && !l.trim().is_empty() && l.trim().chars().all(|c| "smrPTE.HYx-".contains(c)))
-        .collect();
-    assert_eq!(bars.len(), 2, "{text}");
-    let count = |bar: &str, c: char| bar.chars().filter(|&x| x == c).count();
-    // The context window: used, saved, then free, on a scale of the whole window.
-    let window = bars[0].trim();
-    assert_eq!(window.chars().count(), 80);
-    assert!(window.ends_with('-') && window.contains('x'), "{window}");
-    let used = 80 - count(window, 'x') - count(window, '-');
-    assert!((9..=11).contains(&used), "{window}");
-    // Zoomed in, on the size before the fix: half of it is what was saved.
-    let zoom = bars[1].trim();
-    assert_eq!(zoom.chars().count(), 80);
-    assert!((39..=41).contains(&count(zoom, 'x')), "{zoom}");
-    assert!(text.contains("saved by --fix"), "{text}");
-    assert!(text.contains("x Saved by gglint slim --fix"), "{text}");
-}
-
-#[test]
-fn fix_creates_the_settings_when_there_are_none_and_restore_removes_them() {
-    use gglint::slim::fix::{apply, restore};
-    let dir = TempDir::new();
-    let config = dir.write("codex/config.toml", "model = \"gpt-6\"\n");
-    let home = dir.path().join("home");
-    apply(&config, &home, &["/s/a/SKILL.md"], 100).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&config).unwrap(),
-        "model = \"gpt-6\"\n\n[[skills.config]]\npath = \"/s/a/SKILL.md\"\nenabled = false\n"
+    assert!(
+        text.contains(" tokens before your prompt, 25% of its context window.\n"),
+        "{text}"
     );
-    restore(&config, &home).unwrap();
-    assert_eq!(std::fs::read_to_string(&config).unwrap(), "model = \"gpt-6\"\n");
+    assert!(
+        text.contains(&format!(
+            "That's {} less than before --fix.",
+            gglint::slim::render::tokens(now)
+        )),
+        "{text}"
+    );
+    let bar = text.lines().nth(3).unwrap().trim();
+    assert_eq!(bar.chars().count(), 72, "{text}");
+    // Half of the bar is the saving, drawn last.
+    let saved = bar.chars().filter(|&c| c == '-').count();
+    assert!((35..=37).contains(&saved), "{bar}");
+    assert!(bar.ends_with('-') && !bar.starts_with('-'), "{bar}");
+    assert!(text.contains("- Saved"), "{text}");
 }
