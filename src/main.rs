@@ -8,6 +8,8 @@
 //!                               find secrets written out in agent config files
 //! gglint hook [install|print] [--tool T] [--with-mcp] [PATH]
 //!                               run gglint before every commit
+//! gglint slim [codex|claude] [--days N] [PATH]
+//!                               what an agent sends with every request, and what to cut
 //! ```
 
 use std::path::Path;
@@ -21,6 +23,7 @@ use gglint::harness::{
 use gglint::hook::{self, Outcome, Runner, TOOLS, Tool};
 use gglint::report::{self, Diagnostic, Paint, Severity, exit_code};
 use gglint::secrets::{Scope, apply_fixes, ignore_local_files, scan_files};
+use gglint::slim;
 
 const USAGE: &str = "\
 Keep the MCP servers of every coding agent in a repository in sync, and secrets out of their files.
@@ -41,6 +44,10 @@ Usage:
                                     gets gglint as a dev dependency first, with its package
                                     manager. `--tool NAME` picks the tool, `--with-mcp` adds
                                     the MCP check, `hook print` only prints.
+  gglint slim codex [PATH]          how much Codex (or `claude`) sends with every request before
+                                    you type anything: its own prompt and tools, and your skills,
+                                    MCP servers and rules files, with what you haven't used in
+                                    30 days (`--days N`). Nothing is sent to the model.
 
 `--format` takes table, lines, github (annotations for a pull request's diff), sarif (for
 GitHub's Code scanning) or markdown (a pull request comment), for `mcp` and `secrets`.
@@ -85,6 +92,7 @@ fn main() -> ExitCode {
         Some("mcp") => mcp(&args[1..]),
         Some("secrets") => scan_command(&args[1..]),
         Some("hook") => hook_command(&args[1..]),
+        Some("slim") => slim_command(&args[1..]),
         Some("--version" | "-V") => {
             println!("gglint {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -594,6 +602,130 @@ fn hook_command(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `gglint slim`: what an agent sends with every request, and what of it you could cut.
+fn slim_command(args: &[String]) -> ExitCode {
+    let mut agent = None;
+    let mut days: u64 = 30;
+    let mut path = ".".to_string();
+    let mut no_color = std::env::var_os("NO_COLOR").is_some();
+    let mut save: Option<String> = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--days" => match args.next().and_then(|d| d.parse().ok()) {
+                Some(d) => days = d,
+                None => {
+                    eprintln!("error: --days takes a number");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--no-color" => no_color = true,
+            "--save" => match args.next() {
+                Some(file) => save = Some(file.clone()),
+                None => {
+                    eprintln!("error: --save takes a file name");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--help" | "-h" => {
+                print!("{}", usage());
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option {other:?}; see `gglint --help`");
+                return ExitCode::FAILURE;
+            }
+            other => match slim::Agent::parse(other) {
+                Some(found) if agent.is_none() => agent = Some(found),
+                _ => path = other.to_string(),
+            },
+        }
+    }
+    let Some(agent) = agent else {
+        eprintln!("error: name the agent to measure: `gglint slim codex` or `gglint slim claude`");
+        return ExitCode::FAILURE;
+    };
+    let dir = Path::new(&path);
+    if !dir.is_dir() {
+        eprintln!("error: {path} isn't a directory");
+        return ExitCode::FAILURE;
+    }
+    eprintln!(
+        "Starting {} once to measure what it sends; nothing reaches the model…",
+        agent.display_name()
+    );
+    let body = match slim::measure(agent, dir) {
+        Ok(body) => body,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(file) = &save {
+        let pretty = serde_json::to_string_pretty(&body).unwrap_or_default();
+        if let Err(error) = std::fs::write(file, pretty) {
+            eprintln!("error: can't write {file}: {error}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("Saved the request to {file}.");
+    }
+    let breakdown = slim::parts::split(&body);
+    let home = slim::home();
+    let logs = slim::usage::log_dir(agent, &home);
+    let usage = logs
+        .is_dir()
+        .then(|| slim::usage::count(agent, &home, &breakdown.items, days));
+    let style = slim::render::Style {
+        color: !no_color && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        width: terminal_width(),
+    };
+    let report = slim::render::Report {
+        agent: agent.display_name(),
+        bytes: body.to_string().len(),
+        breakdown: &breakdown,
+        used_in: usage.as_ref().map(|u| u.used_in.as_slice()),
+        sessions: usage.as_ref().map_or(0, |u| u.sessions),
+        days,
+    };
+    print!("{}", slim::render::draw(&style, &report));
+    ExitCode::SUCCESS
+}
+
+/// The terminal's width in columns, or 80.
+fn terminal_width() -> usize {
+    if let Some(columns) = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()) {
+        return columns;
+    }
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Size {
+            rows: u16,
+            cols: u16,
+            x: u16,
+            y: u16,
+        }
+        unsafe extern "C" {
+            fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+        }
+        #[cfg(target_os = "macos")]
+        const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
+        #[cfg(not(target_os = "macos"))]
+        const TIOCGWINSZ: std::ffi::c_ulong = 0x5413;
+        let mut size = Size {
+            rows: 0,
+            cols: 0,
+            x: 0,
+            y: 0,
+        };
+        // SAFETY: TIOCGWINSZ fills a `winsize`, which `Size` matches.
+        if unsafe { ioctl(1, TIOCGWINSZ, &mut size as *mut Size) } == 0 && size.cols > 0 {
+            return size.cols as usize;
+        }
+    }
+    80
 }
 
 /// The agent `--source` names, or the exit code after saying why it isn't one.

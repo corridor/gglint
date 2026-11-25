@@ -1,0 +1,257 @@
+//! `gglint slim`: splitting a request into its parts, counting use from session logs, and the
+//! report.
+
+mod common;
+
+use common::TempDir;
+use gglint::slim::parts::{Kind, split};
+use gglint::slim::render::{Report, Style, draw};
+use gglint::slim::usage::count_in;
+use gglint::slim::{Agent, command};
+use serde_json::json;
+
+fn codex_request() -> serde_json::Value {
+    let skills = "<skills_instructions>\n## Skills\n### Skill roots\n\
+        - `r0` = `/home/me/.codex/skills/.system`\n\
+        - `r1` = `/home/me/.codex/plugins/cache/openai-curated-remote/vercel/1.0.0/skills`\n\
+        ### Available skills\n\
+        - imagegen: Make images. (file: r0/imagegen/SKILL.md)\n\
+        - deploy: Deploy to Vercel. (file: r1/deploy/SKILL.md)\n\
+        - logs: Read Vercel logs. (file: r1/logs/SKILL.md)\n\
+        </skills_instructions>";
+    json!({
+        "model": "gpt-6",
+        "stream": true,
+        "input": [
+            { "role": "developer", "type": "additional_tools", "tools": [
+                { "name": "functions", "tools": [{ "name": "exec", "description": "Run a command" }] },
+                { "name": "mcp__github", "tools": [{ "name": "create_issue", "description": "Open an issue" }] }
+            ]},
+            { "role": "developer", "type": "message", "content": [{ "type": "input_text", "text": "You are Codex." }] },
+            { "role": "developer", "type": "message", "content": [
+                { "type": "input_text", "text": skills },
+                { "type": "input_text", "text": "<tools>\nDeferred tool namespaces:\n- mcp__linear: Issues.\n</tools>" }
+            ]},
+            { "role": "user", "type": "message", "content": [
+                { "type": "input_text", "text": "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>Be brief.</INSTRUCTIONS>" },
+                { "type": "input_text", "text": "<environment_context><cwd>/repo</cwd></environment_context>" }
+            ]},
+            { "role": "user", "type": "message", "content": [{ "type": "input_text", "text": "ok" }] },
+            { "type": "configuration_update", "settings": {} }
+        ]
+    })
+}
+
+#[test]
+fn a_codex_request_is_split_into_its_parts_and_owners() {
+    let parts = split(&codex_request());
+    // Codex's own words around the list of MCP namespaces are its prompt too.
+    assert_eq!(
+        parts.size(Kind::AgentPrompt),
+        "You are Codex.".len() + "<tools>\nDeferred tool namespaces:\n</tools>".len()
+    );
+    assert_eq!(parts.size(Kind::Prompt), 2);
+    assert!(parts.size(Kind::Skills) > 0 && parts.size(Kind::Mcp) > 0 && parts.size(Kind::AgentTools) > 0);
+    assert!(parts.size(Kind::Environment) > 0 && parts.size(Kind::Settings) > 0);
+    assert_eq!(parts.size(Kind::History), 0);
+
+    let skills: Vec<(&str, &str, &str)> = parts
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Skills)
+        .map(|i| (i.name.as_str(), i.group.as_str(), i.needle.as_str()))
+        .collect();
+    assert_eq!(
+        skills,
+        [
+            ("imagegen", "built in", "imagegen/SKILL.md"),
+            ("deploy", "plugin vercel", "deploy/SKILL.md"),
+            ("logs", "plugin vercel", "logs/SKILL.md"),
+        ]
+    );
+    let servers: Vec<&str> = parts
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Mcp)
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(servers, ["github", "linear"]);
+    let rules: Vec<&str> = parts
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Rules)
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(rules, ["/repo/AGENTS.md"]);
+    // Every character is counted once.
+    assert_eq!(parts.total(), parts.sizes.iter().map(|(_, n)| n).sum::<usize>());
+}
+
+#[test]
+fn a_claude_code_request_is_split_into_its_parts_and_owners() {
+    let body = json!({
+        "model": "claude",
+        "system": [{ "type": "text", "text": "You are Claude Code." }],
+        "tools": [
+            { "name": "Bash", "description": "Run a command", "input_schema": {} },
+            { "name": "mcp__github__create_issue", "description": "Open an issue", "input_schema": {} }
+        ],
+        "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "<system-reminder>\nContents of /repo/CLAUDE.md (project instructions):\nBe brief.\n</system-reminder>" },
+            { "type": "text", "text": "<system-reminder>\nThe following skills are available for use with the Skill tool:\n- superpowers:brainstorming: Brainstorm first.\n- pdf: Read PDFs.\n</system-reminder>" },
+            { "type": "text", "text": "ok" }
+        ]}]
+    });
+    let parts = split(&body);
+    assert_eq!(parts.size(Kind::AgentPrompt), "You are Claude Code.".len());
+    assert_eq!(parts.size(Kind::Prompt), 2);
+    let names: Vec<(Kind, &str, &str)> = parts
+        .items
+        .iter()
+        .map(|i| (i.kind, i.name.as_str(), i.group.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (Kind::Mcp, "github", ""),
+            (Kind::Rules, "/repo/CLAUDE.md", ""),
+            (Kind::Skills, "superpowers:brainstorming", "plugin superpowers"),
+            (Kind::Skills, "pdf", ""),
+        ]
+    );
+}
+
+#[test]
+fn only_tool_calls_count_as_use() {
+    let dir = TempDir::new();
+    let parts = split(&codex_request());
+    // The skills list every session starts with names every skill; only the call counts.
+    dir.write(
+        "2026/11/25/rollout-a.jsonl",
+        concat!(
+            r#"{"type":"response_item","payload":{"type":"message","content":"deploy/SKILL.md logs/SKILL.md mcp__github"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call","input":"cat /home/me/x/deploy/SKILL.md"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"mcp__github__create_issue"}}"#,
+            "\n",
+        ),
+    );
+    dir.write(
+        "2026/11/24/rollout-b.jsonl",
+        r#"{"type":"response_item","payload":{"type":"function_call","name":"exec","arguments":"cat deploy/SKILL.md"}}"#,
+    );
+    let usage = count_in(Agent::Codex, dir.path(), &parts.items, 30);
+    assert_eq!(usage.sessions, 2);
+    let used: Vec<(&str, usize)> = parts
+        .items
+        .iter()
+        .map(|i| i.name.as_str())
+        .zip(usage.used_in.iter().copied())
+        .collect();
+    assert!(used.contains(&("deploy", 2)), "{used:?}");
+    assert!(used.contains(&("logs", 0)), "{used:?}");
+    assert!(used.contains(&("imagegen", 0)), "{used:?}");
+    assert!(used.contains(&("github", 1)), "{used:?}");
+    assert!(used.contains(&("linear", 0)), "{used:?}");
+}
+
+#[test]
+fn the_report_shows_the_parts_and_what_could_be_saved() {
+    let parts = split(&codex_request());
+    let used_in: Vec<usize> = parts.items.iter().map(|i| usize::from(i.name == "deploy")).collect();
+    let report = Report {
+        agent: "Codex",
+        bytes: 4096,
+        breakdown: &parts,
+        used_in: Some(&used_in),
+        sessions: 3,
+        days: 30,
+    };
+    let text = draw(
+        &Style {
+            color: false,
+            width: 60,
+        },
+        &report,
+    );
+    assert!(
+        text.starts_with("Codex · measured from one request of 4 KB, not sent to the model\n"),
+        "{text}"
+    );
+    assert!(text.contains("s Skills list · 3"), "{text}");
+    assert!(text.contains("P Codex's system prompt"), "{text}");
+    assert!(text.contains("plugin vercel · 2 skills"), "{text}");
+    assert!(text.contains("1 of 2 used"), "{text}");
+    assert!(text.contains("MCP server linear"), "{text}");
+    assert!(text.contains("(3 session logs read)"), "{text}");
+    // The bar fills the width, less its margin, and your prompt always shows.
+    let bar = text
+        .lines()
+        .find(|l| l.starts_with("  ") && l.trim().chars().all(|c| "smrPTE.HY".contains(c)))
+        .unwrap();
+    assert_eq!(bar.trim().chars().count(), 56);
+    assert!(bar.contains('Y'));
+}
+
+#[test]
+fn codex_is_pointed_at_the_listener() {
+    let (args, env) = command(Agent::Codex, "http://127.0.0.1:9/backend-api/codex");
+    assert!(args[1].contains("base_url=\"http://127.0.0.1:9/backend-api/codex\""));
+    assert_eq!(
+        &args[2..],
+        [
+            "-c",
+            "model_provider=\"gglint_slim\"",
+            "exec",
+            "--skip-git-repo-check",
+            "ok"
+        ]
+    );
+    assert!(env.is_empty());
+    let (args, env) = command(Agent::Claude, "http://127.0.0.1:9");
+    assert_eq!(args, ["-p", "ok"]);
+    assert_eq!(
+        env,
+        [("ANTHROPIC_BASE_URL".to_string(), "http://127.0.0.1:9".to_string())]
+    );
+}
+
+/// A stand-in `codex` that sends one request to its base URL, the way Codex does.
+#[cfg(unix)]
+#[test]
+fn measures_a_request_without_sending_it_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let fake = dir.write(
+        "bin/codex",
+        r#"#!/bin/sh
+for a in "$@"; do case "$a" in *base_url=*) url=$(printf '%s' "$a" | sed 's/.*base_url="\([^"]*\)".*/\1/');; esac; done
+curl -s -H 'content-type: application/json' --data '{"model":"m","instructions":"You are Codex.","input":[{"role":"user","content":[{"type":"input_text","text":"ok"}]}]}' "$url/responses"
+"#,
+    );
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir.write("repo/AGENTS.md", "Be brief.\n");
+    let path = format!(
+        "{}:{}",
+        dir.path().join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_gglint"))
+        .args(["slim", "codex", "--no-color"])
+        .arg(dir.path().join("repo"))
+        .env("PATH", path)
+        .env("HOME", dir.path())
+        .env("CODEX_HOME", dir.path().join("codex-home"))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("P Codex's system prompt"), "{text}");
+    assert!(text.contains("Y Your prompt"), "{text}");
+    assert!(text.contains("No session logs found"), "{text}");
+}
