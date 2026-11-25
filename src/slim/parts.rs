@@ -69,6 +69,8 @@ pub struct Item {
     pub group: String,
     /// How to recognise it being used in a session log.
     pub needle: String,
+    /// The skill's `SKILL.md`, where the request names it.
+    pub path: Option<String>,
     pub chars: usize,
 }
 
@@ -255,6 +257,7 @@ fn rules(out: &mut Breakdown, name: String, chars: usize) {
         kind: Kind::Rules,
         group: String::new(),
         needle: String::new(),
+        path: None,
         name,
         chars,
     });
@@ -297,6 +300,7 @@ fn skills(out: &mut Breakdown, text: &str) {
             kind: Kind::Skills,
             group: skill_group(&full),
             needle: format!("{dir}/SKILL.md"),
+            path: full.starts_with('/').then(|| full.clone()),
             name,
             chars: len(line),
         });
@@ -314,6 +318,7 @@ fn skills(out: &mut Breakdown, text: &str) {
                 out.items.push(Item {
                     kind: Kind::Skills,
                     needle: format!("\"skill\":\"{name}\""),
+                    path: None,
                     name: name.to_string(),
                     group,
                     chars: len(line),
@@ -370,6 +375,7 @@ fn mcp(out: &mut Breakdown, server: String, chars: usize) {
         Some(item) => item.chars += chars,
         None => out.items.push(Item {
             kind: Kind::Mcp,
+            path: None,
             needle: format!("mcp__{}", server.replace("codex_apps/", "codex_apps__")),
             group: String::new(),
             name: server,

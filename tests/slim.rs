@@ -255,3 +255,62 @@ curl -s -H 'content-type: application/json' --data '{"model":"m","instructions":
     assert!(text.contains("Y Your prompt"), "{text}");
     assert!(text.contains("No session logs found"), "{text}");
 }
+
+#[test]
+fn fix_turns_skills_off_and_restore_puts_the_file_back() {
+    use gglint::slim::fix::{apply, override_value, restore};
+    let dir = TempDir::new();
+    let original = "# my settings\nmodel = \"gpt-6\" # the model\n\n[[skills.config]]\npath = \"/s/keep/SKILL.md\"\nenabled = false\n\n[[skills.config]]\npath = \"/s/mine/SKILL.md\"\nenabled = true\n";
+    let config = dir.write("codex/config.toml", original);
+    let home = dir.path().join("home");
+
+    // The preview keeps entries already there, and turns the new ones off.
+    let preview = override_value(&config, &["/s/mine/SKILL.md", "/s/new/SKILL.md"]).unwrap();
+    assert_eq!(
+        preview,
+        r#"skills.config=[{path="/s/keep/SKILL.md",enabled=false},{path="/s/mine/SKILL.md",enabled=false},{path="/s/new/SKILL.md",enabled=false}]"#
+    );
+
+    let (changed, backup) = apply(&config, &home, &["/s/mine/SKILL.md", "/s/new/SKILL.md"]).unwrap();
+    assert_eq!(changed, 2);
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+    let fixed = std::fs::read_to_string(&config).unwrap();
+    assert!(
+        fixed.starts_with("# my settings\nmodel = \"gpt-6\" # the model\n"),
+        "{fixed}"
+    );
+    assert!(
+        fixed.contains("path = \"/s/mine/SKILL.md\"\nenabled = false"),
+        "{fixed}"
+    );
+    assert!(
+        fixed.ends_with("[[skills.config]]\npath = \"/s/new/SKILL.md\"\nenabled = false\n"),
+        "{fixed}"
+    );
+    // Again, nothing more to change.
+    assert_eq!(
+        apply(&config, &home, &["/s/mine/SKILL.md", "/s/new/SKILL.md"])
+            .unwrap()
+            .0,
+        0
+    );
+
+    assert_eq!(restore(&config, &home).unwrap(), 2);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
+    assert_eq!(restore(&config, &home).unwrap(), 0);
+}
+
+#[test]
+fn fix_creates_the_settings_when_there_are_none_and_restore_removes_them() {
+    use gglint::slim::fix::{apply, restore};
+    let dir = TempDir::new();
+    let config = dir.write("codex/config.toml", "model = \"gpt-6\"\n");
+    let home = dir.path().join("home");
+    apply(&config, &home, &["/s/a/SKILL.md"]).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&config).unwrap(),
+        "model = \"gpt-6\"\n\n[[skills.config]]\npath = \"/s/a/SKILL.md\"\nenabled = false\n"
+    );
+    restore(&config, &home).unwrap();
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "model = \"gpt-6\"\n");
+}

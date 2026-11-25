@@ -48,6 +48,9 @@ Usage:
                                     you type anything: its own prompt and tools, and your skills,
                                     MCP servers and rules files, with what you haven't used in
                                     30 days (`--days N`). Nothing is sent to the model.
+  gglint slim codex --fix           turn off the skills you haven't used, in Codex's settings,
+                                    after showing the measured saving; `--yes` skips the
+                                    question, `--restore` turns them back on
 
 `--format` takes table, lines, github (annotations for a pull request's diff), sarif (for
 GitHub's Code scanning) or markdown (a pull request comment), for `mcp` and `secrets`.
@@ -611,6 +614,8 @@ fn slim_command(args: &[String]) -> ExitCode {
     let mut path = ".".to_string();
     let mut no_color = std::env::var_os("NO_COLOR").is_some();
     let mut save: Option<String> = None;
+    let mut overrides: Vec<String> = Vec::new();
+    let (mut fix, mut yes, mut restore) = (false, false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -622,6 +627,16 @@ fn slim_command(args: &[String]) -> ExitCode {
                 }
             },
             "--no-color" => no_color = true,
+            "--fix" => fix = true,
+            "--yes" | "-y" => yes = true,
+            "--restore" => restore = true,
+            "--set" => match args.next() {
+                Some(value) => overrides.push(value.clone()),
+                None => {
+                    eprintln!("error: --set takes KEY=VALUE, as Codex's -c does");
+                    return ExitCode::FAILURE;
+                }
+            },
             "--save" => match args.next() {
                 Some(file) => save = Some(file.clone()),
                 None => {
@@ -647,6 +662,34 @@ fn slim_command(args: &[String]) -> ExitCode {
         eprintln!("error: name the agent to measure: `gglint slim codex` or `gglint slim claude`");
         return ExitCode::FAILURE;
     };
+    if (fix || restore) && agent != slim::Agent::Codex {
+        eprintln!("error: --fix and --restore work for Codex so far");
+        return ExitCode::FAILURE;
+    }
+    let config = slim::codex_home().join("config.toml");
+    if restore {
+        return match slim::fix::restore(&config, &slim::home()) {
+            Ok(0) => {
+                println!(
+                    "Nothing to restore: `gglint slim --fix` hasn't changed {}.",
+                    config.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(n) => {
+                println!(
+                    "Turned {n} skill{} back on in {}.",
+                    if n == 1 { "" } else { "s" },
+                    config.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let dir = Path::new(&path);
     if !dir.is_dir() {
         eprintln!("error: {path} isn't a directory");
@@ -656,7 +699,7 @@ fn slim_command(args: &[String]) -> ExitCode {
         "Starting {} once to measure what it sends; nothing reaches the model…",
         agent.display_name()
     );
-    let body = match slim::measure(agent, dir) {
+    let body = match slim::measure_with(agent, dir, &overrides) {
         Ok(body) => body,
         Err(error) => {
             eprintln!("error: {error}");
@@ -690,7 +733,117 @@ fn slim_command(args: &[String]) -> ExitCode {
         days,
     };
     print!("{}", slim::render::draw(&style, &report));
-    ExitCode::SUCCESS
+    if !fix {
+        return ExitCode::SUCCESS;
+    }
+    let Some(usage) = &usage else {
+        eprintln!("error: --fix needs Codex's session logs, to know what you use; none were found");
+        return ExitCode::FAILURE;
+    };
+    slim_fix(dir, &config, &breakdown, &usage.used_in, yes)
+}
+
+/// `gglint slim codex --fix`: measures with the unused skills off, shows the saving, asks, and
+/// turns them off in Codex's `config.toml`.
+fn slim_fix(dir: &Path, config: &Path, breakdown: &slim::parts::Breakdown, used_in: &[usize], yes: bool) -> ExitCode {
+    use slim::parts::Kind;
+    use slim::render::tokens;
+    let unused = slim::fix::unused_skills(breakdown, used_in);
+    if unused.is_empty() {
+        println!("\nNothing to turn off: every skill was used.");
+        return ExitCode::SUCCESS;
+    }
+    let paths: Vec<&str> = unused.iter().filter_map(|item| item.path.as_deref()).collect();
+    let preview = match slim::fix::override_value(config, &paths) {
+        Ok(preview) => preview,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    eprintln!(
+        "\nMeasuring again with the {} unused skills turned off, for this run only…",
+        paths.len()
+    );
+    let after = match slim::measure_with(slim::Agent::Codex, dir, &[preview]) {
+        Ok(after) => slim::parts::split(&after),
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let overhead = |b: &slim::parts::Breakdown| b.total() - b.size(Kind::Prompt);
+    let (was, now) = (overhead(breakdown), overhead(&after));
+    let gone = paths.len() as isize
+        - (after.items.iter().filter(|i| i.kind == Kind::Skills).count() as isize
+            - (breakdown.items.iter().filter(|i| i.kind == Kind::Skills).count() - paths.len()) as isize);
+
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for item in &unused {
+        let name = if item.group.is_empty() {
+            "other".to_string()
+        } else {
+            item.group.clone()
+        };
+        match groups.iter_mut().find(|(g, _)| *g == name) {
+            Some((_, n)) => *n += 1,
+            None => groups.push((name, 1)),
+        }
+    }
+    groups.sort_by_key(|g| std::cmp::Reverse(g.1));
+    println!(
+        "\n  --fix turns off {} skills you haven't used, in {}:",
+        paths.len(),
+        config.display()
+    );
+    for (group, n) in &groups {
+        println!("    {group} · {n} skill{}", if *n == 1 { "" } else { "s" });
+    }
+    let saved = was.saturating_sub(now);
+    println!(
+        "\n  Every request: ≈ {} → {} tokens (−{}, −{:.0}%). Measured, not estimated.",
+        tokens(was),
+        tokens(now),
+        tokens(saved),
+        saved as f64 * 100.0 / was.max(1) as f64
+    );
+    if gone < paths.len() as isize {
+        println!(
+            "  {} of them were still listed with the setting on; Codex may not honour it for every skill.",
+            paths.len() as isize - gone
+        );
+    }
+    println!("  Nothing is deleted. `gglint slim codex --restore` turns them all back on.");
+
+    if !yes {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            eprintln!("\nerror: run with --yes to turn them off without being asked");
+            return ExitCode::FAILURE;
+        }
+        print!("\n  Turn them off? [y/N] ");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            println!("  Left as it was.");
+            return ExitCode::SUCCESS;
+        }
+    }
+    match slim::fix::apply(config, &slim::home(), &paths) {
+        Ok((n, backup)) => {
+            println!(
+                "\n  Turned off {n} skill{} in {}.\n  A copy of the file from before is in {}.",
+                if n == 1 { "" } else { "s" },
+                config.display(),
+                backup.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// The terminal's width in columns, or 80.

@@ -7,6 +7,7 @@
 //! request into what the agent adds and what your setup adds, and `usage` reads the agent's
 //! own session logs to see which skills and MCP servers you've used.
 
+pub mod fix;
 pub mod parts;
 pub mod render;
 pub mod usage;
@@ -77,7 +78,8 @@ pub fn codex_uses_chatgpt(codex_home: &Path) -> bool {
         })
 }
 
-fn codex_home() -> PathBuf {
+/// Codex's settings folder: `CODEX_HOME`, or `~/.codex`.
+pub fn codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".codex"))
@@ -290,14 +292,59 @@ fn read_request(reader: &mut impl BufRead) -> Option<Request> {
 
 /// Starts `agent` in `dir` once and returns the main request it tried to send, as JSON.
 pub fn measure(agent: Agent, dir: &Path) -> Result<Value, String> {
+    measure_with(agent, dir, &[])
+}
+
+/// `measure`, with settings overridden for this run only (Codex's `-c key=value`), to see
+/// what a change would save before making it.
+pub fn measure_with(agent: Agent, dir: &Path, overrides: &[String]) -> Result<Value, String> {
+    if agent == Agent::Claude {
+        return run(agent, dir, overrides, Duration::ZERO);
+    }
+    // Codex loads the plugins of a ChatGPT account (`*-remote` marketplaces) in the background,
+    // so a run can still beat them. A request that leaves out such a marketplace with skills on
+    // disk is measured again, waiting longer, and the larger request kept.
+    let first = run(agent, dir, overrides, Duration::from_secs(4))?;
+    let text = first.to_string();
+    let cache = codex_home().join("plugins").join("cache");
+    let missing = std::fs::read_dir(&cache).into_iter().flatten().flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        name.ends_with("-remote") && has_skill(&entry.path(), 6) && !text.contains(&format!("/plugins/cache/{name}"))
+    });
+    if !missing {
+        return Ok(first);
+    }
+    match run(agent, dir, overrides, Duration::from_secs(10)) {
+        Ok(second) if second.to_string().len() > text.len() => Ok(second),
+        _ => Ok(first),
+    }
+}
+
+/// Whether a `SKILL.md` is in `dir`, at most `depth` folders down.
+fn has_skill(dir: &Path, depth: usize) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            depth > 0 && has_skill(&path, depth - 1)
+        } else {
+            entry.file_name() == "SKILL.md"
+        }
+    })
+}
+
+/// One run of the agent, with read-only answers held for `hold`.
+fn run(agent: Agent, dir: &Path, overrides: &[String], hold: Duration) -> Result<Value, String> {
     let (upstream, path) = upstream(agent, codex_uses_chatgpt(&codex_home()));
-    let hold = match agent {
-        Agent::Codex => Duration::from_secs(4),
-        Agent::Claude => Duration::ZERO,
-    };
     let (port, kept) = listen(upstream, hold)?;
     let base = format!("http://127.0.0.1:{port}{path}");
-    let (args, env) = command(agent, &base);
+    let (mut args, env) = command(agent, &base);
+    if agent == Agent::Codex {
+        let at = 0;
+        for (index, value) in overrides.iter().enumerate() {
+            args.insert(at + index * 2, "-c".to_string());
+            args.insert(at + index * 2 + 1, value.clone());
+        }
+    }
     let mut child = Command::new(agent.program())
         .args(&args)
         .envs(env)
@@ -388,4 +435,28 @@ pub fn home() -> PathBuf {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default()
+}
+
+/// The UTC time now, as `2026-11-25T10-36-44`, for file names.
+pub fn stamp() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
 }
