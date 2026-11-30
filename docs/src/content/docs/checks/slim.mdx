@@ -3,6 +3,8 @@ title: What agents send
 description: gglint slim measures what Claude Code or Codex sends with every request before you type anything, finds the skills you haven't used, and turns them off.
 ---
 
+import SlimTerminal from '../../../components/SlimTerminal.astro';
+
 Every request a coding agent makes starts with the same block of context: its own prompt and
 tools, then everything you've added, such as skills, MCP tools and rules files like
 `CLAUDE.md`. It's sent again with every message, and it takes room in the context window before
@@ -14,7 +16,7 @@ and which of your skills you haven't used lately.
 uvx gglint slim claude   # or: uvx gglint slim codex
 ```
 
-![gglint slim claude in a terminal: Claude Code sends 42.2K tokens before your prompt, 21% of its context window, drawn as a bar split into your skills (4.3K, 30 of 42 unused), your rules files (798) and Claude Code's own (37.1K), then how to list the unused skills and turn them off](/gglint/slim.svg)
+<SlimTerminal />
 
 It works with Claude Code and Codex, using their `claude` or `codex` command, or the copy that
 comes with the Claude or ChatGPT desktop app. Run it in a repository to include that
@@ -51,7 +53,7 @@ uvx gglint slim claude --fix      # turn them off
 `--fix` measures again with the unused skills off and shows the result before it changes
 anything:
 
-![gglint slim claude --fix in a terminal: with 30 unused skills off, 42.2K becomes 39.0K tokens (-8%), drawn as a shorter bar with the 3.2K saved in grey, then the question whether to turn them off](/gglint/slim-fix.svg)
+<SlimTerminal start="fix" />
 
 Nothing is deleted or uninstalled. Each skill is turned off in the agent's own user settings:
 
