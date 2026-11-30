@@ -8,6 +8,8 @@
 //!                               find secrets written out in agent config files
 //! gglint hook [install|print] [--tool T] [--with-mcp] [PATH]
 //!                               run gglint before every commit
+//! gglint slim [codex|claude] [--days N] [PATH]
+//!                               what an agent sends with every request, and what to cut
 //! ```
 
 use std::path::Path;
@@ -21,6 +23,7 @@ use gglint::harness::{
 use gglint::hook::{self, Outcome, Runner, TOOLS, Tool};
 use gglint::report::{self, Diagnostic, Paint, Severity, exit_code};
 use gglint::secrets::{Scope, apply_fixes, ignore_local_files, scan_files};
+use gglint::slim;
 
 const USAGE: &str = "\
 Keep the MCP servers of every coding agent in a repository in sync, and secrets out of their files.
@@ -41,6 +44,16 @@ Usage:
                                     gets gglint as a dev dependency first, with its package
                                     manager. `--tool NAME` picks the tool, `--with-mcp` adds
                                     the MCP check, `hook print` only prints.
+  gglint slim codex [PATH]          how much Codex (or `claude`) sends with every request before
+                                    you type anything: its own prompt and tools, and your skills,
+                                    MCP servers and rules files, with what you haven't used in
+                                    30 days (`--days N`). Nothing is sent to the model.
+  gglint slim codex --unused        list the skills you haven't used, with what each one adds
+                                    to every request
+  gglint slim codex --fix           turn off the skills you haven't used, in Codex's
+                                    config.toml or Claude Code's settings.json (where /name
+                                    still runs them), after showing the measured saving;
+                                    `--yes` skips the question, `--restore` turns them back on
 
 `--format` takes table, lines, github (annotations for a pull request's diff), sarif (for
 GitHub's Code scanning) or markdown (a pull request comment), for `mcp` and `secrets`.
@@ -85,6 +98,7 @@ fn main() -> ExitCode {
         Some("mcp") => mcp(&args[1..]),
         Some("secrets") => scan_command(&args[1..]),
         Some("hook") => hook_command(&args[1..]),
+        Some("slim") => slim_command(&args[1..]),
         Some("--version" | "-V") => {
             println!("gglint {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -594,6 +608,324 @@ fn hook_command(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `gglint slim`: what an agent sends with every request, and what of it you could cut.
+fn slim_command(args: &[String]) -> ExitCode {
+    let mut agent = None;
+    let mut days: u64 = 30;
+    let mut path = ".".to_string();
+    let mut no_color = std::env::var_os("NO_COLOR").is_some();
+    let mut save: Option<String> = None;
+    let mut overrides: Vec<String> = Vec::new();
+    let (mut fix, mut yes, mut restore, mut list) = (false, false, false, false);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--days" => match args.next().and_then(|d| d.parse().ok()) {
+                Some(d) => days = d,
+                None => {
+                    eprintln!("error: --days takes a number");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--no-color" => no_color = true,
+            "--fix" => fix = true,
+            "--unused" => list = true,
+            "--yes" | "-y" => yes = true,
+            "--restore" => restore = true,
+            "--set" => match args.next() {
+                Some(value) => overrides.push(value.clone()),
+                None => {
+                    eprintln!(
+                        "error: --set takes KEY=VALUE for Codex (its -c), or a JSON object for Claude Code (its --settings)"
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--save" => match args.next() {
+                Some(file) => save = Some(file.clone()),
+                None => {
+                    eprintln!("error: --save takes a file name");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--help" | "-h" => {
+                print!("{}", usage());
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option {other:?}; see `gglint --help`");
+                return ExitCode::FAILURE;
+            }
+            other => match slim::Agent::parse(other) {
+                Some(found) if agent.is_none() => agent = Some(found),
+                _ => path = other.to_string(),
+            },
+        }
+    }
+    let Some(agent) = agent else {
+        eprintln!("error: name the agent to measure: `gglint slim codex` or `gglint slim claude`");
+        return ExitCode::FAILURE;
+    };
+    if restore {
+        let undone = match agent {
+            slim::Agent::Codex => slim::fix::restore(&slim::codex_home().join("config.toml"), &slim::home()),
+            slim::Agent::Claude => slim::fix::claude_restore(&slim::claude_settings(), &slim::home()),
+        };
+        return match undone {
+            Ok(0) => {
+                println!("Nothing to undo.");
+                ExitCode::SUCCESS
+            }
+            Ok(n) => {
+                println!("Turned {n} skill{} back on.", if n == 1 { "" } else { "s" });
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    let dir = Path::new(&path);
+    if !dir.is_dir() {
+        eprintln!("error: {path} isn't a directory");
+        return ExitCode::FAILURE;
+    }
+    let progress = Progress::start(&format!("Measuring {}…", agent.display_name()));
+    let measured = slim::measure_with(agent, dir, &overrides);
+    progress.done();
+    let body = match measured {
+        Ok(body) => body,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(file) = &save {
+        let pretty = serde_json::to_string_pretty(&body).unwrap_or_default();
+        if let Err(error) = std::fs::write(file, pretty) {
+            eprintln!("error: can't write {file}: {error}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let mut breakdown = slim::parts::split(&body);
+    let home = slim::home();
+    // As your settings are now: the session it's from may be older than a `--fix`.
+    let listed = (agent == slim::Agent::Claude)
+        .then(|| slim::usage::latest_claude_skills(&home))
+        .flatten()
+        .map(|listed| {
+            let hidden = slim::fix::claude_hidden(&slim::claude_settings());
+            let hidden: Vec<&str> = hidden.iter().map(String::as_str).collect();
+            slim::parts::without_skills(&listed, &hidden)
+        });
+    if let Some(listed) = &listed {
+        breakdown.replace_skills(listed);
+    }
+    let logs = slim::usage::log_dir(agent, &home);
+    let usage = logs
+        .is_dir()
+        .then(|| slim::usage::count(agent, &home, &breakdown.items, days));
+    let style = slim::render::Style {
+        color: !no_color && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        width: terminal_width(),
+    };
+    let command = format!("gglint slim {}", agent.program());
+    let report = slim::render::Report {
+        agent: agent.display_name(),
+        command: &command,
+        breakdown: &breakdown,
+        used_in: usage.as_ref().map(|u| u.used_in.as_slice()),
+        days,
+        window: slim::context_window(agent, &body),
+        baseline: slim::fix::baseline(agent, &home),
+        fixable: true,
+        advice: !fix,
+    };
+    if list {
+        print!("{}", slim::render::unused_list(&style, &report));
+        return ExitCode::SUCCESS;
+    }
+    print!("{}", slim::render::draw(&style, &report));
+    if !fix {
+        return ExitCode::SUCCESS;
+    }
+    let Some(usage) = &usage else {
+        return ExitCode::FAILURE;
+    };
+    slim_fix(agent, dir, listed.as_deref(), &report, &usage.used_in, yes, &style)
+}
+
+/// `gglint slim codex --fix`: measures with the unused skills off, shows the result, asks, and
+/// turns them off in Codex's `config.toml`, or Claude Code's `settings.json`. `listed` is the
+/// skills list Claude Code's desktop app sent last.
+fn slim_fix(
+    agent: slim::Agent,
+    dir: &Path,
+    listed: Option<&str>,
+    report: &slim::render::Report,
+    used_in: &[usize],
+    yes: bool,
+    style: &slim::render::Style,
+) -> ExitCode {
+    use slim::render::tokens;
+    let config = slim::codex_home().join("config.toml");
+    let unused = slim::fix::unused_skills(agent, report.breakdown, used_in);
+    let paths = slim::fix::keys(agent, &unused);
+    if paths.is_empty() {
+        println!("\nNothing to turn off.");
+        return ExitCode::SUCCESS;
+    }
+    let preview = match agent {
+        slim::Agent::Codex => slim::fix::override_value(&config, &paths),
+        slim::Agent::Claude => Ok(slim::fix::claude_override_value(&paths)),
+    };
+    let preview = match preview {
+        Ok(preview) => preview,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let progress = Progress::start("Checking the saving…");
+    let measured = slim::measure_with(agent, dir, &[preview]);
+    progress.done();
+    let mut after = match measured {
+        Ok(after) => slim::parts::split(&after),
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // The desktop app's own skills aren't in a measured run: its list, less the ones off.
+    if let Some(listed) = listed {
+        after.replace_skills(&slim::parts::without_skills(listed, &paths));
+    }
+    let was = report.before();
+    // On the scale of the size before any fix, so the after bar is shorter.
+    let baseline = report.baseline.unwrap_or(was).max(was);
+    // Each item's use, looked up by its name in the measurement before: the lists differ.
+    let after_used: Vec<usize> = after
+        .items
+        .iter()
+        .map(|item| {
+            report
+                .breakdown
+                .items
+                .iter()
+                .position(|was| was.kind == item.kind && was.name == item.name)
+                .map_or(0, |at| used_in[at])
+        })
+        .collect();
+    let after_report = slim::render::Report {
+        breakdown: &after,
+        used_in: Some(&after_used),
+        ..*report
+    };
+    let now = after_report.before();
+    println!(
+        "\nWith {} unused skills off: {} → {} tokens ({}%).\n",
+        paths.len(),
+        tokens(was),
+        tokens(now),
+        -((was.saturating_sub(now)) as f64 * 100.0 / was.max(1) as f64).round()
+    );
+    print!("{}", slim::render::chart(style, &after_report, baseline));
+
+    if !yes {
+        if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+            eprintln!("\nerror: add --yes to apply without being asked");
+            return ExitCode::FAILURE;
+        }
+        let keep = if agent == slim::Agent::Claude {
+            " You can still run each as /name."
+        } else {
+            ""
+        };
+        print!("\nTurn them off? Nothing is deleted.{keep} [y/N] ");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            return ExitCode::SUCCESS;
+        }
+    }
+    let applied = match agent {
+        slim::Agent::Codex => slim::fix::apply(&config, &slim::home(), &paths, baseline),
+        slim::Agent::Claude => slim::fix::claude_apply(&slim::claude_settings(), &slim::home(), &paths, baseline),
+    };
+    match applied {
+        Ok(_) => {
+            if agent == slim::Agent::Claude {
+                println!("Done. New sessions start without them.");
+            } else {
+                println!("Done.");
+            }
+            println!("Undo with {} --restore", report.command);
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// A one-line note on stderr while something slow runs, erased when it's done. Only in a
+/// terminal; in a script it prints nothing.
+struct Progress(bool);
+
+impl Progress {
+    fn start(text: &str) -> Progress {
+        let on = std::io::IsTerminal::is_terminal(&std::io::stderr());
+        if on {
+            eprint!("\x1b[2m{text}\x1b[0m");
+        }
+        Progress(on)
+    }
+
+    fn done(self) {
+        if self.0 {
+            eprint!("\r\x1b[2K");
+        }
+    }
+}
+
+/// The terminal's width in columns, or 80.
+fn terminal_width() -> usize {
+    if let Some(columns) = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok()) {
+        return columns;
+    }
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Size {
+            rows: u16,
+            cols: u16,
+            x: u16,
+            y: u16,
+        }
+        unsafe extern "C" {
+            fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+        }
+        #[cfg(target_os = "macos")]
+        const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
+        #[cfg(not(target_os = "macos"))]
+        const TIOCGWINSZ: std::ffi::c_ulong = 0x5413;
+        let mut size = Size {
+            rows: 0,
+            cols: 0,
+            x: 0,
+            y: 0,
+        };
+        // SAFETY: TIOCGWINSZ fills a `winsize`, which `Size` matches.
+        if unsafe { ioctl(1, TIOCGWINSZ, &mut size as *mut Size) } == 0 && size.cols > 0 {
+            return size.cols as usize;
+        }
+    }
+    80
 }
 
 /// The agent `--source` names, or the exit code after saying why it isn't one.
