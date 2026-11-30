@@ -26,7 +26,7 @@ use gglint::secrets::{Scope, apply_fixes, ignore_local_files, scan_files};
 use gglint::slim;
 
 const USAGE: &str = "\
-Keep the MCP servers of every coding agent in a repository in sync, and secrets out of their files.
+Check and fix the config files of your coding agents.
 
 Usage:
   gglint mcp [PATH]                 compare each coding agent's MCP servers
