@@ -16,7 +16,7 @@ inputs:
     default: "."
   version:
     description: The version of gglint to run, from PyPI.
-    default: "0.5.1"
+    default: "0.6.0"
   fail-on-problems:
     description: Fail the job when gglint finds a problem.
     default: "true"

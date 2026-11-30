@@ -8,10 +8,11 @@ gglint mcp     [--fix] [--source AGENT] [--format FORMAT] [PATH]
 gglint mcp     --servers [PATH]
 gglint secrets [--fix] [--staged] [--format FORMAT] [PATH | FILE...]
 gglint hook    [install | print] [--tool NAME] [--with-mcp] [PATH]
+gglint slim    claude | codex [--unused | --fix [--yes] | --restore] [--days N] [PATH]
 ```
 
-`PATH` is the root of the repository, and defaults to where you are. Every command exits with `0`
-when everything is fine and `1` when it found a problem. Colours are turned off when the output
+`PATH` is the root of the repository, and defaults to where you are. `mcp`, `secrets` and `hook`
+exit with `0` when everything is fine and `1` when they found a problem. Colours are turned off when the output
 isn't a terminal or `NO_COLOR` is set.
 
 ## `gglint mcp`
@@ -47,3 +48,18 @@ Sets up a check [before every commit](/gglint/guides/pre-commit/).
 | `print`       | Only prints the lines to add                                       |
 | `--tool NAME` | `husky`, `git`, `pre-commit`, `lefthook` or `lint-staged`          |
 | `--with-mcp`  | Also checks MCP servers                                            |
+
+## `gglint slim`
+
+Measures [what Claude Code or Codex sends](/gglint/checks/slim/) with every request before you
+type anything, and which of your skills you haven't used. It exits with `0` once it has
+measured, whatever it found, and `1` if it couldn't start the agent.
+
+| Option        | What it does                                                          |
+| ------------- | --------------------------------------------------------------------- |
+| `--unused`    | List the skills you haven't used, with what each one costs            |
+| `--fix`       | Turn them off in the agent's user settings, after showing the saving  |
+| `--yes`       | With `--fix`, don't ask first                                         |
+| `--restore`   | Turn back on what `--fix` turned off                                  |
+| `--days N`    | How far back a use counts, in days (default 30)                       |
+| `--save FILE` | Save the measured request as JSON                                     |

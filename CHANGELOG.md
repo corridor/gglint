@@ -4,6 +4,42 @@ All notable changes to gglint are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and gglint follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-11-30
+
+`gglint slim` shows what Claude Code or Codex sends with every request before you type
+anything, which of your skills you haven't used, and turns those off. gglint now describes
+itself in one line: check and fix the config files of your coding agents.
+
+### Added
+
+- `gglint slim claude` and `gglint slim codex` measure the context an agent sends with every
+  request: its own prompt and tools, then your skills, rules files and MCP tools, in tokens and
+  as a share of the context window. gglint starts the agent once with its API address pointed
+  at a listener on `127.0.0.1`; the request for the model is kept and never sent on, so
+  measuring uses none of your plan. The agent's read-only requests, such as its model list, go
+  on to its own API, so the measurement matches a real request.
+- It reads the agent's own session logs, on your machine, to see which skills you've called in
+  the last 30 days (`--days N`), and says how many weren't used and what they cost.
+  `--unused` lists them, with each one's plugin and size.
+- `gglint slim --fix` measures again with the unused skills off, shows the saving, asks, and
+  turns them off in the agent's user settings; nothing is deleted. Claude Code gets
+  `skillOverrides` entries set to `user-invocable-only` in `~/.claude/settings.json`, so
+  `/name` still runs them, and Codex gets `[[skills.config]]` entries with `enabled = false` in
+  `~/.codex/config.toml`. Comments and formatting are kept, a copy of the file from before is
+  kept in `~/.gglint/slim/`, and later runs show what every fix together saved.
+  `--restore` undoes exactly what `--fix` changed, and `--yes` applies without asking.
+- Claude Code and Codex are found on `PATH`, or else inside the Claude or ChatGPT desktop app.
+  Claude Code is measured with a placeholder API key and `--no-session-persistence`, so it
+  needs no sign-in and the run isn't saved in your history, and the skills the desktop app adds
+  are read from your latest session's log.
+- A documentation page, [What agents send](https://corridor.github.io/gglint/checks/slim/).
+
+### Changed
+
+- gglint's description, in the README, the documentation, `gglint --help` and on PyPI and npm,
+  is now "Check and fix the config files of your coding agents."
+- The documentation site's landing page leads with that line and the agents gglint reads.
+
 ## [0.5.1] - 2026-11-20
 
 pre-commit runs gglint's hooks without uv, in any repository: they come from
@@ -272,6 +308,7 @@ First release.
 - Wheels for Linux (x86_64 and aarch64, glibc and musl), macOS (Intel and Apple silicon) and
   Windows (x64 and ARM64).
 
+[0.6.0]: https://github.com/corridor/gglint/releases/tag/v0.6.0
 [0.5.1]: https://github.com/corridor/gglint/releases/tag/v0.5.1
 [0.5.0]: https://github.com/corridor/gglint/releases/tag/v0.5.0
 [0.4.5]: https://github.com/corridor/gglint/releases/tag/v0.4.5

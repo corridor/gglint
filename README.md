@@ -10,7 +10,7 @@ Check and fix the config files of your coding agents.
 
 Claude Code, Codex, Cursor, Gemini CLI, VS Code and sixteen other coding agents are each set
 up by their own files in a repository (see [Supported agents](#supported-agents)). gglint
-checks those files for two problems:
+finds three problems in them:
 
 - **MCP servers that drift apart.** Each agent reads MCP servers from its own config file, in
   its own format. In a repository set up for more than one of them, a server is added to
@@ -21,6 +21,11 @@ checks those files for two problems:
   all, in `.claude/settings.local.json`, and tokens get pasted into `.mcp.json`,
   `.codex/config.toml` and `CLAUDE.md`. `gglint secrets` finds them, replaces the ones it can
   with environment variables, and stops the agents' personal files from being committed.
+- **Context spent on skills you don't use.** Every request Claude Code or Codex makes starts
+  with its own prompt and tools, then your skills, rules files and MCP tools, sent again with
+  every message. Every installed skill is listed, used or not. `gglint slim` measures that
+  block without sending anything to the model, lists the skills you haven't used in 30 days,
+  and turns them off.
 
 **[Read the documentation](https://corridor.github.io/gglint/)** for guides, a page for every
 rule, and how each agent's files are read and written.
@@ -47,6 +52,7 @@ hover:
 | [`gglint secrets`](#finding-secrets) | Finds credentials written out in agent config and instruction files, and replaces them with environment variables. |
 | [GitHub Action](#github-action) | Runs both on every pull request: annotations on the diff, a comment, and Code scanning. It only reports. |
 | [`gglint hook`](#before-every-commit) | Runs the secrets check before every commit, through husky, git, pre-commit, lefthook or lint-staged. |
+| [`gglint slim`](#what-agents-send) | Measures what Claude Code or Codex sends before your prompt, and turns off the skills you don't use. |
 
 - **One view of every agent.** A table shows which agent gets which server, and how each
   one differs.
@@ -61,8 +67,8 @@ hover:
 - **Personal files stay personal.** Committing `.claude/settings.local.json`,
   `CLAUDE.local.md`, another agent's personal settings, or an agent's login or `.env` file
   fails the check, whatever is in it.
-- **Fast and read-only by default.** gglint reads a few files at fixed paths and typically
-  finishes in under a millisecond. It never starts a server or downloads anything.
+- **Fast and read-only by default.** `mcp` and `secrets` read a few files at fixed paths and
+  typically finish in under a millisecond. They never start a server or download anything.
 - **Built for CI.** It exits with status 1 when it finds a problem, prints annotations for a
   pull request or a SARIF log, and runs as a [GitHub Action](#github-action).
 
@@ -124,13 +130,14 @@ gglint mcp [--fix] [--source AGENT] [--format FORMAT] [PATH]
 gglint mcp --servers [PATH]
 gglint secrets [--fix] [--staged] [--format FORMAT] [PATH | FILE...]
 gglint hook [install|print] [--tool NAME] [--with-mcp] [PATH]
+gglint slim claude|codex [--unused | --fix [--yes] | --restore] [--days N] [PATH]
 ```
 
 Run `gglint` as `uvx gglint`, `npx @gglint/cli`, `pnpm dlx @gglint/cli` or `bunx @gglint/cli`;
 the examples below use `uvx`.
 
-The options below are for `gglint mcp`; [`secrets`](#finding-secrets) and
-[`hook`](#before-every-commit) describe their own.
+The options below are for `gglint mcp`; [`secrets`](#finding-secrets),
+[`hook`](#before-every-commit) and [`slim`](#what-agents-send) describe their own.
 
 | Option              | Effect                                                                                   |
 | ------------------- | ---------------------------------------------------------------------------------------- |
@@ -252,7 +259,7 @@ pre-commit installs gglint from PyPI itself. Nobody needs uv, in any repository:
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/corridor/gglint-pre-commit
-    rev: v0.5.1
+    rev: v0.6.0
     hooks:
       - id: gglint-secrets
       - id: gglint-mcp      # optional: the MCP servers of every agent match
@@ -261,6 +268,53 @@ repos:
 Each release is published there within the hour, and `pre-commit autoupdate` moves to it. In
 any other repository, the hooks of husky, git and lefthook run `uvx gglint@<version>`,
 pinned to the version that wrote them, so uv has to be installed.
+
+## What agents send
+
+Every request a coding agent makes starts with the same context: its own prompt and tools,
+then your skills, rules files such as `CLAUDE.md`, and MCP tools. It's sent again with every
+message and takes room in the context window before you've typed anything. `gglint slim`
+measures it for Claude Code or Codex, and shows which of your skills you haven't used:
+
+```sh
+uvx gglint slim claude   # or: uvx gglint slim codex
+```
+
+```text
+Claude Code sends 42.1K tokens before your prompt, 21% of its context window.
+
+  sssssssraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+  s Your skills         4.3K   30 of 42 unused
+  r Your rules files     708
+  a Claude Code        37.1K   built in
+
+  30 skills weren't used in 30 days, mostly no plugin (12), anthropic-skills (10), superpowers (8).
+  gglint slim claude --unused lists them.
+  gglint slim claude --fix turns them off and saves about 2.7K tokens per request.
+```
+
+gglint starts the agent once with the prompt `ok` and its API address pointed at a listener on
+`127.0.0.1`. The request meant for the model is kept and answered with an error, so nothing
+reaches the model and measuring uses none of your plan. The agent's read-only requests, such as
+its model list, go on to its own API, so the measurement matches a real request. A skill counts
+as used when the agent called it in a session in the last 30 days (`--days N`), read from the
+agent's own session logs, which never leave your machine. It finds `claude` and `codex` on your
+`PATH`, or the copy that comes with the Claude or ChatGPT desktop app.
+
+| Option      | Effect                                                                                     |
+| ----------- | ------------------------------------------------------------------------------------------ |
+| `--unused`  | List the unused skills, with each one's plugin and what it adds to every request.         |
+| `--fix`     | Measure with them off, show the saving, ask, then turn them off. `--yes` doesn't ask.     |
+| `--restore` | Turn back on everything `--fix` turned off, leaving anything you've changed since.        |
+| `--days N`  | Count a skill as used if it was called in the last `N` days. Defaults to 30.              |
+
+`--fix` deletes nothing. In Claude Code it sets each skill to `user-invocable-only` under
+`skillOverrides` in `~/.claude/settings.json`, so the model no longer sees it but `/name` still
+runs it. In Codex it adds a `[[skills.config]]` entry with `enabled = false` to
+`~/.codex/config.toml`. New sessions start without them. A copy of the file from before is kept
+in `~/.gglint/slim/`. See [What agents send](https://corridor.github.io/gglint/checks/slim/) in
+the documentation for more.
 
 ## What gglint checks
 
@@ -538,15 +592,21 @@ To run gglint without the action:
 
 ```yaml
       - uses: astral-sh/setup-uv@v7
-      - run: uvx gglint@0.5.1 mcp --format github
-      - run: uvx gglint@0.5.1 secrets --format github
+      - run: uvx gglint@0.6.0 mcp --format github
+      - run: uvx gglint@0.6.0 secrets --format github
 ```
 
 ## Security
 
 - **Read-only by default.** Without `--fix`, gglint reads files and writes nothing.
-- **Nothing is executed or fetched.** MCP servers aren't started, packages aren't resolved,
-  and environment variables aren't expanded. It's safe to run on an untrusted repository.
+- **Nothing is executed or fetched.** `mcp`, `secrets` and `hook` don't start MCP servers,
+  resolve packages or expand environment variables. It's safe to run them on an untrusted
+  repository.
+- **`gglint slim` runs the agent, when you ask.** It starts Claude Code or Codex once, with its
+  API address pointed at a listener on `127.0.0.1`. The request for the model is never sent on;
+  read-only `GET` requests, such as the model list, go on to the agent's own API with its own
+  headers. Session logs are read on your machine only. `--fix` changes only the agent's user
+  settings file, after asking, and keeps a copy first.
 - **Secrets stay out of the output.** Environment variables and headers are printed by name
   only, and `gglint secrets` shows a secret's kind, the name it's under and where it is, never
   its value.
@@ -575,6 +635,10 @@ To run gglint without the action:
   read `.env` files or other source, and doesn't search git history: a secret that was ever
   committed has to be rotated. An agent's `.env` file is reported once it's in git, but not
   read.
+- `gglint slim` measures Claude Code and Codex only, and estimates tokens as 4 characters
+  each. For Claude Code it takes the skills list from your latest session's log, because the
+  desktop app adds skills that a measured run doesn't have; with no session yet, it shows only
+  the skills of a plain `claude` run.
 - `gglint secrets --fix` can't change a value for an agent that has no way to refer to an
   environment variable, such as Codex in `http_headers`; it reports it and says what to use
   instead.
