@@ -6,8 +6,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/corridor/gglint/blob/main/LICENSE)
 [![Docs](https://img.shields.io/badge/docs-corridor.github.io%2Fgglint-blue.svg)](https://corridor.github.io/gglint/)
 
-Keep every coding agent in your repository in sync, and keep secrets out of their config
-files.
+Check and fix the config files of your coding agents.
 
 Claude Code, Codex, Cursor, Gemini CLI, VS Code and sixteen other coding agents are each set
 up by their own files in a repository (see [Supported agents](#supported-agents)). gglint

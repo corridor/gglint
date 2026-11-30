@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "gglint"
-description = "Keep the MCP servers of Claude Code, Codex, Cursor, Gemini CLI and other coding agents in sync, and secrets out of their config files"
+description = "Check and fix the config files of your coding agents."
 readme = "README.md"
 # The wheels hold a compiled program, not Python code, so any Python 3 can install them.
 requires-python = ">=3.8"

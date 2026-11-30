@@ -274,11 +274,10 @@ fn prints_the_version_and_usage() {
     assert!(help.status.success());
     let help = String::from_utf8(help.stdout).unwrap();
     assert!(help.contains("gglint mcp --fix [PATH]"), "{help}");
-    // The first line says what gglint is for: both checks, not only MCP servers.
-    let summary = help.lines().next().unwrap();
-    assert!(
-        summary.contains("MCP servers") && summary.contains("secrets"),
-        "{summary}"
+    // The first line says what gglint is for, in the same words as its package description.
+    assert_eq!(
+        help.lines().next().unwrap(),
+        "Check and fix the config files of your coding agents."
     );
     // Every agent, with the name `--source` takes and the file it's read from.
     for words in [
@@ -299,7 +298,7 @@ fn prints_the_version_and_usage() {
     assert!(
         String::from_utf8(bare.stderr)
             .unwrap()
-            .starts_with("Keep the MCP servers")
+            .starts_with("Check and fix the config files")
     );
 }
 

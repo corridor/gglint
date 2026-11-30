@@ -23,7 +23,7 @@ export default defineConfig({
     starlight({
       title: 'gglint',
       description:
-        'A linter for coding-agent setup: gglint checks the files that set up Claude Code, Codex, Cursor and 18 more for drifted MCP servers and leaked secrets.',
+        'Check and fix the config files of your coding agents: gglint keeps MCP servers in sync and secrets out of Claude Code, Codex, Cursor and 18 more.',
       favicon: '/favicon.svg',
       logo: { light: './src/assets/logo-light.svg', dark: './src/assets/logo-dark.svg' },
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/corridor/gglint' }],
