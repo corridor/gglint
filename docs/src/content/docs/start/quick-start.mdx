@@ -11,9 +11,11 @@ so on. Over time those files drift. You add an MCP server for one agent and forg
 or you approve a command in Claude Code and your database password gets saved in a settings file
 that ends up in git.
 
-gglint reads all of those files and tells you what's wrong. Right now it checks two things: that
-every agent gets the same MCP servers, and that no secret is written into an agent's files. It
-fixes most of what it finds, and it never deletes anything.
+gglint reads all of those files and tells you what's wrong. In a repository it checks two
+things: that every agent gets the same MCP servers, and that no secret is written into an agent's
+files. It fixes most of what it finds, and it never deletes anything. On your own machine,
+[`gglint slim`](/gglint/checks/slim/) shows what Claude Code or Codex sends with every request
+and turns off the skills you don't use.
 
 You don't need to install or configure anything. From the root of your repository:
 
