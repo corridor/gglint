@@ -116,7 +116,7 @@ fn a_claude_code_request_is_split_into_its_parts_and_owners() {
             (Kind::Mcp, "github", ""),
             (Kind::Rules, "/repo/CLAUDE.md", ""),
             (Kind::Skills, "superpowers:brainstorming", "plugin superpowers"),
-            (Kind::Skills, "pdf", ""),
+            (Kind::Skills, "pdf", "no plugin"),
         ]
     );
 }
@@ -243,11 +243,13 @@ fn codex_is_pointed_at_the_listener() {
     );
     assert!(env.is_empty());
     let (args, env) = command(Agent::Claude, "http://127.0.0.1:9");
-    assert_eq!(args, ["-p", "ok"]);
+    assert_eq!(args, ["-p", "--no-session-persistence", "ok"]);
+    // Only for the one run slim starts; nothing is written to the user's settings.
     assert_eq!(
-        env,
-        [("ANTHROPIC_BASE_URL".to_string(), "http://127.0.0.1:9".to_string())]
+        env[0],
+        ("ANTHROPIC_BASE_URL".to_string(), "http://127.0.0.1:9".to_string())
     );
+    assert_eq!(env[1].0, "ANTHROPIC_API_KEY");
 }
 
 /// A stand-in `codex` that sends one request to its base URL, the way Codex does.
@@ -307,7 +309,10 @@ fn fix_turns_skills_off_and_restore_puts_the_file_back() {
     );
 
     let (changed, backup) = apply(&config, &home, &["/s/mine/SKILL.md", "/s/new/SKILL.md"], 1000).unwrap();
-    assert_eq!(gglint::slim::fix::baseline(&home), Some(1000));
+    assert_eq!(
+        gglint::slim::fix::baseline(gglint::slim::Agent::Codex, &home),
+        Some(1000)
+    );
     assert_eq!(changed, 2);
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
     let fixed = std::fs::read_to_string(&config).unwrap();
@@ -334,7 +339,75 @@ fn fix_turns_skills_off_and_restore_puts_the_file_back() {
     assert_eq!(restore(&config, &home).unwrap(), 2);
     assert_eq!(std::fs::read_to_string(&config).unwrap(), original);
     assert_eq!(restore(&config, &home).unwrap(), 0);
-    assert_eq!(gglint::slim::fix::baseline(&home), None);
+    assert_eq!(gglint::slim::fix::baseline(gglint::slim::Agent::Codex, &home), None);
+}
+
+#[test]
+fn claude_fix_hides_skills_in_settings_and_restore_puts_the_file_back() {
+    use gglint::slim::Agent;
+    use gglint::slim::fix::{baseline, claude_apply, claude_override_value, claude_restore};
+    let dir = TempDir::new();
+    let original = "{\n  // mine\n  \"model\": \"opus\",\n  \"skillOverrides\": {\n    \"pdf\": \"off\",\n    \"docx\": \"name-only\"\n  }\n}\n";
+    let settings = dir.write("claude/settings.json", original);
+    let home = dir.path().join("home");
+
+    assert_eq!(
+        claude_override_value(&["loop", "superpowers:brainstorming"]),
+        r#"{"skillOverrides":{"loop":"user-invocable-only","superpowers:brainstorming":"user-invocable-only"}}"#
+    );
+
+    // `pdf` is already off and stays so; `docx` still sends its name, so it changes.
+    let names = ["pdf", "docx", "loop", "superpowers:brainstorming"];
+    let (changed, backup) = claude_apply(&settings, &home, &names, 900).unwrap();
+    assert_eq!(changed, 3);
+    assert_eq!(baseline(Agent::Claude, &home), Some(900));
+    assert_eq!(baseline(Agent::Codex, &home), None);
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
+    let fixed = std::fs::read_to_string(&settings).unwrap();
+    assert!(fixed.starts_with("{\n  // mine\n  \"model\": \"opus\","), "{fixed}");
+    for (name, value) in [
+        ("pdf", "off"),
+        ("docx", "user-invocable-only"),
+        ("loop", "user-invocable-only"),
+        ("superpowers:brainstorming", "user-invocable-only"),
+    ] {
+        assert!(fixed.contains(&format!("\"{name}\": \"{value}\"")), "{fixed}");
+    }
+    assert_eq!(claude_apply(&settings, &home, &names, 500).unwrap().0, 0);
+
+    assert_eq!(claude_restore(&settings, &home).unwrap(), 3);
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), original);
+    assert_eq!(claude_restore(&settings, &home).unwrap(), 0);
+    assert_eq!(baseline(Agent::Claude, &home), None);
+}
+
+#[test]
+fn claude_fix_makes_settings_when_there_are_none_and_restore_leaves_no_overrides() {
+    use gglint::slim::fix::{claude_apply, claude_restore};
+    let dir = TempDir::new();
+    let settings = dir.path().join("claude/settings.json");
+    let home = dir.path().join("home");
+    claude_apply(&settings, &home, &["loop"], 100).unwrap();
+    let fixed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(fixed["skillOverrides"]["loop"], "user-invocable-only");
+    // A value you changed yourself since is left as it is.
+    let theirs = std::fs::read_to_string(&settings)
+        .unwrap()
+        .replace("user-invocable-only", "on");
+    std::fs::write(&settings, theirs).unwrap();
+    assert_eq!(claude_restore(&settings, &home).unwrap(), 0);
+    let kept: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(kept["skillOverrides"]["loop"], "on");
+}
+
+#[test]
+fn a_claude_skills_list_without_the_ones_turned_off() {
+    let list =
+        "The following skills are available:\n\n- pdf: PDFs\n- loop: Loops: on a timer\n- superpowers:tdd: Tests\n";
+    assert_eq!(
+        gglint::slim::parts::without_skills(list, &["loop", "superpowers:tdd"]),
+        "The following skills are available:\n\n- pdf: PDFs\n"
+    );
 }
 
 /// After a fix the bar keeps its scale: the request is a shorter bar, with what was saved

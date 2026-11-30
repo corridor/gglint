@@ -100,3 +100,33 @@ pub fn count_in(agent: Agent, dir: &Path, items: &[Item], days: u64) -> Usage {
         used_in,
     }
 }
+
+/// The skills list in your latest Claude Code session, as the app sent it: Claude Code records
+/// it in the session's log as an `attachment`. The desktop app adds skills of its own, so this
+/// is the list it really sends, which a run of Claude Code alone doesn't have.
+pub fn latest_claude_skills(home: &Path) -> Option<String> {
+    let mut logs = recent_logs(&log_dir(Agent::Claude, home), 30);
+    logs.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).and_then(|m| m.modified()).ok()));
+    for log in logs.iter().take(20) {
+        let Ok(bytes) = std::fs::read(log) else { continue };
+        let found = bytes.split(|&b| b == b'\n').rev().find_map(|line| {
+            if memmem::find(line, b"The following skills are available").is_none()
+                || memmem::find(line, b"\"type\":\"attachment\"").is_none()
+            {
+                return None;
+            }
+            let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+            entry
+                .get("rendered")?
+                .as_array()?
+                .iter()
+                .filter_map(|r| r.get("content")?.as_str())
+                .find(|text| text.contains("The following skills are available"))
+                .map(str::to_string)
+        });
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}

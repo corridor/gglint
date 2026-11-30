@@ -50,9 +50,10 @@ Usage:
                                     30 days (`--days N`). Nothing is sent to the model.
   gglint slim codex --unused        list the skills you haven't used, with what each one adds
                                     to every request
-  gglint slim codex --fix           turn off the skills you haven't used, in Codex's settings,
-                                    after showing the measured saving; `--yes` skips the
-                                    question, `--restore` turns them back on
+  gglint slim codex --fix           turn off the skills you haven't used, in Codex's
+                                    config.toml or Claude Code's settings.json (where /name
+                                    still runs them), after showing the measured saving;
+                                    `--yes` skips the question, `--restore` turns them back on
 
 `--format` takes table, lines, github (annotations for a pull request's diff), sarif (for
 GitHub's Code scanning) or markdown (a pull request comment), for `mcp` and `secrets`.
@@ -636,7 +637,9 @@ fn slim_command(args: &[String]) -> ExitCode {
             "--set" => match args.next() {
                 Some(value) => overrides.push(value.clone()),
                 None => {
-                    eprintln!("error: --set takes KEY=VALUE, as Codex's -c does");
+                    eprintln!(
+                        "error: --set takes KEY=VALUE for Codex (its -c), or a JSON object for Claude Code (its --settings)"
+                    );
                     return ExitCode::FAILURE;
                 }
             },
@@ -665,13 +668,12 @@ fn slim_command(args: &[String]) -> ExitCode {
         eprintln!("error: name the agent to measure: `gglint slim codex` or `gglint slim claude`");
         return ExitCode::FAILURE;
     };
-    if (fix || restore) && agent != slim::Agent::Codex {
-        eprintln!("error: --fix and --restore only work for Codex so far");
-        return ExitCode::FAILURE;
-    }
-    let config = slim::codex_home().join("config.toml");
     if restore {
-        return match slim::fix::restore(&config, &slim::home()) {
+        let undone = match agent {
+            slim::Agent::Codex => slim::fix::restore(&slim::codex_home().join("config.toml"), &slim::home()),
+            slim::Agent::Claude => slim::fix::claude_restore(&slim::claude_settings(), &slim::home()),
+        };
+        return match undone {
             Ok(0) => {
                 println!("Nothing to undo.");
                 ExitCode::SUCCESS
@@ -708,8 +710,20 @@ fn slim_command(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let breakdown = slim::parts::split(&body);
+    let mut breakdown = slim::parts::split(&body);
     let home = slim::home();
+    // As your settings are now: the session it's from may be older than a `--fix`.
+    let listed = (agent == slim::Agent::Claude)
+        .then(|| slim::usage::latest_claude_skills(&home))
+        .flatten()
+        .map(|listed| {
+            let hidden = slim::fix::claude_hidden(&slim::claude_settings());
+            let hidden: Vec<&str> = hidden.iter().map(String::as_str).collect();
+            slim::parts::without_skills(&listed, &hidden)
+        });
+    if let Some(listed) = &listed {
+        breakdown.replace_skills(listed);
+    }
     let logs = slim::usage::log_dir(agent, &home);
     let usage = logs
         .is_dir()
@@ -726,10 +740,8 @@ fn slim_command(args: &[String]) -> ExitCode {
         used_in: usage.as_ref().map(|u| u.used_in.as_slice()),
         days,
         window: slim::context_window(agent, &body),
-        baseline: (agent == slim::Agent::Codex)
-            .then(|| slim::fix::baseline(&home))
-            .flatten(),
-        fixable: agent == slim::Agent::Codex,
+        baseline: slim::fix::baseline(agent, &home),
+        fixable: true,
         advice: !fix,
     };
     if list {
@@ -743,27 +755,34 @@ fn slim_command(args: &[String]) -> ExitCode {
     let Some(usage) = &usage else {
         return ExitCode::FAILURE;
     };
-    slim_fix(dir, &config, &report, &usage.used_in, yes, &style)
+    slim_fix(agent, dir, listed.as_deref(), &report, &usage.used_in, yes, &style)
 }
 
 /// `gglint slim codex --fix`: measures with the unused skills off, shows the result, asks, and
-/// turns them off in Codex's `config.toml`.
+/// turns them off in Codex's `config.toml`, or Claude Code's `settings.json`. `listed` is the
+/// skills list Claude Code's desktop app sent last.
 fn slim_fix(
+    agent: slim::Agent,
     dir: &Path,
-    config: &Path,
+    listed: Option<&str>,
     report: &slim::render::Report,
     used_in: &[usize],
     yes: bool,
     style: &slim::render::Style,
 ) -> ExitCode {
     use slim::render::tokens;
-    let unused = slim::fix::unused_skills(report.breakdown, used_in);
-    if unused.is_empty() {
+    let config = slim::codex_home().join("config.toml");
+    let unused = slim::fix::unused_skills(agent, report.breakdown, used_in);
+    let paths = slim::fix::keys(agent, &unused);
+    if paths.is_empty() {
         println!("\nNothing to turn off.");
         return ExitCode::SUCCESS;
     }
-    let paths: Vec<&str> = unused.iter().filter_map(|item| item.path.as_deref()).collect();
-    let preview = match slim::fix::override_value(config, &paths) {
+    let preview = match agent {
+        slim::Agent::Codex => slim::fix::override_value(&config, &paths),
+        slim::Agent::Claude => Ok(slim::fix::claude_override_value(&paths)),
+    };
+    let preview = match preview {
         Ok(preview) => preview,
         Err(error) => {
             eprintln!("error: {error}");
@@ -771,20 +790,38 @@ fn slim_fix(
         }
     };
     let progress = Progress::start("Checking the saving…");
-    let measured = slim::measure_with(slim::Agent::Codex, dir, &[preview]);
+    let measured = slim::measure_with(agent, dir, &[preview]);
     progress.done();
-    let after = match measured {
+    let mut after = match measured {
         Ok(after) => slim::parts::split(&after),
         Err(error) => {
             eprintln!("error: {error}");
             return ExitCode::FAILURE;
         }
     };
+    // The desktop app's own skills aren't in a measured run: its list, less the ones off.
+    if let Some(listed) = listed {
+        after.replace_skills(&slim::parts::without_skills(listed, &paths));
+    }
     let was = report.before();
     // On the scale of the size before any fix, so the after bar is shorter.
     let baseline = report.baseline.unwrap_or(was).max(was);
+    // Each item's use, looked up by its name in the measurement before: the lists differ.
+    let after_used: Vec<usize> = after
+        .items
+        .iter()
+        .map(|item| {
+            report
+                .breakdown
+                .items
+                .iter()
+                .position(|was| was.kind == item.kind && was.name == item.name)
+                .map_or(0, |at| used_in[at])
+        })
+        .collect();
     let after_report = slim::render::Report {
         breakdown: &after,
+        used_in: Some(&after_used),
         ..*report
     };
     let now = after_report.before();
@@ -802,7 +839,12 @@ fn slim_fix(
             eprintln!("\nerror: add --yes to apply without being asked");
             return ExitCode::FAILURE;
         }
-        print!("\nTurn them off? Nothing is deleted. [y/N] ");
+        let keep = if agent == slim::Agent::Claude {
+            " You can still run each as /name."
+        } else {
+            ""
+        };
+        print!("\nTurn them off? Nothing is deleted.{keep} [y/N] ");
         let _ = std::io::Write::flush(&mut std::io::stdout());
         let mut answer = String::new();
         let _ = std::io::stdin().read_line(&mut answer);
@@ -810,9 +852,18 @@ fn slim_fix(
             return ExitCode::SUCCESS;
         }
     }
-    match slim::fix::apply(config, &slim::home(), &paths, baseline) {
+    let applied = match agent {
+        slim::Agent::Codex => slim::fix::apply(&config, &slim::home(), &paths, baseline),
+        slim::Agent::Claude => slim::fix::claude_apply(&slim::claude_settings(), &slim::home(), &paths, baseline),
+    };
+    match applied {
         Ok(_) => {
-            println!("Done. Undo with {} --restore", report.command);
+            if agent == slim::Agent::Claude {
+                println!("Done. New sessions start without them.");
+            } else {
+                println!("Done.");
+            }
+            println!("Undo with {} --restore", report.command);
             ExitCode::SUCCESS
         }
         Err(error) => {

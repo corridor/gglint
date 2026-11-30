@@ -55,6 +55,54 @@ impl Agent {
 /// How long to keep listening after the first request, for the agent's retries.
 const SETTLE_SECONDS: u64 = 2;
 
+/// Where to find `agent`: its command on `PATH`, or else the copy inside its desktop app,
+/// which most people have instead. Claude's desktop app keeps Claude Code under
+/// `~/Library/Application Support/Claude/claude-code/<version>/`, and ChatGPT's keeps Codex in
+/// `ChatGPT.app`. Both share their settings, skills and session history with the command.
+pub fn find(agent: Agent) -> Option<PathBuf> {
+    let on_path = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(agent.program()))
+            .find(|candidate| candidate.is_file())
+    });
+    on_path.or_else(|| {
+        let home = home();
+        match agent {
+            Agent::Codex => [
+                PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
+                home.join("Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file()),
+            Agent::Claude => {
+                let root = home.join("Library/Application Support/Claude/claude-code");
+                let mut versions: Vec<PathBuf> = std::fs::read_dir(&root)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .collect();
+                // Newest first: 2.1.328 before 2.1.295.
+                let key = |p: &PathBuf| -> Vec<u64> {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.split('.').filter_map(|x| x.parse().ok()).collect())
+                        .unwrap_or_default()
+                };
+                versions.sort_by_key(|p| std::cmp::Reverse(key(p)));
+                versions.into_iter().find_map(|version| {
+                    std::fs::read_dir(&version)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|build| build.path().join("claude.app/Contents/MacOS/claude"))
+                        .find(|p| p.is_file())
+                })
+            }
+        }
+    })
+}
+
 /// The prompt sent to measure: as short as a prompt gets.
 pub const PROMPT: &str = "ok";
 
@@ -85,13 +133,33 @@ pub fn codex_home() -> PathBuf {
         .unwrap_or_else(|| home().join(".codex"))
 }
 
+/// Claude Code's user settings, where `--fix` turns skills off. The desktop app's Code tab
+/// reads the same file.
+pub fn claude_settings() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join(".claude"))
+        .join("settings.json")
+}
+
 /// The program and arguments that start `agent` once with its requests sent to `base`, the
 /// listener's address followed by the path from `upstream`.
 pub fn command(agent: Agent, base: &str) -> (Vec<String>, Vec<(String, String)>) {
     match agent {
+        // Claude Code's request never reaches Anthropic, so it needs no sign-in: a placeholder
+        // key lets it run whether or not you've signed in, as the desktop app does it its own
+        // way.
+        // `--no-session-persistence`: a measurement isn't a session of yours, so it isn't kept
+        // in your history.
         Agent::Claude => (
-            vec!["-p".into(), PROMPT.into()],
-            vec![("ANTHROPIC_BASE_URL".into(), base.to_string())],
+            vec!["-p".into(), "--no-session-persistence".into(), PROMPT.into()],
+            vec![
+                ("ANTHROPIC_BASE_URL".into(), base.to_string()),
+                (
+                    "ANTHROPIC_API_KEY".into(),
+                    "gglint-slim-measures-without-sending".into(),
+                ),
+            ],
         ),
         Agent::Codex => (
             vec![
@@ -295,7 +363,8 @@ pub fn measure(agent: Agent, dir: &Path) -> Result<Value, String> {
     measure_with(agent, dir, &[])
 }
 
-/// `measure`, with settings overridden for this run only (Codex's `-c key=value`), to see
+/// `measure`, with settings overridden for this run only (Codex's `-c key=value`, Claude
+/// Code's `--settings JSON`), to see
 /// what a change would save before making it.
 pub fn measure_with(agent: Agent, dir: &Path, overrides: &[String]) -> Result<Value, String> {
     if agent == Agent::Claude {
@@ -338,14 +407,29 @@ fn run(agent: Agent, dir: &Path, overrides: &[String], hold: Duration) -> Result
     let (port, kept) = listen(upstream, hold)?;
     let base = format!("http://127.0.0.1:{port}{path}");
     let (mut args, env) = command(agent, &base);
-    if agent == Agent::Codex {
-        let at = 0;
-        for (index, value) in overrides.iter().enumerate() {
-            args.insert(at + index * 2, "-c".to_string());
-            args.insert(at + index * 2 + 1, value.clone());
+    match agent {
+        Agent::Codex => {
+            for (index, value) in overrides.iter().enumerate() {
+                args.insert(index * 2, "-c".to_string());
+                args.insert(index * 2 + 1, value.clone());
+            }
+        }
+        // Claude Code takes extra settings as one JSON object, laid over your own.
+        Agent::Claude => {
+            if let Some(settings) = overrides.last() {
+                args.insert(0, "--settings".to_string());
+                args.insert(1, settings.clone());
+            }
         }
     }
-    let mut child = Command::new(agent.program())
+    let program = find(agent).ok_or_else(|| {
+        format!(
+            "can't find {}: install its desktop app or its `{}` command",
+            agent.display_name(),
+            agent.program()
+        )
+    })?;
+    let mut child = Command::new(&program)
         .args(&args)
         .envs(env)
         .current_dir(dir)
@@ -353,7 +437,7 @@ fn run(agent: Agent, dir: &Path, overrides: &[String], hold: Duration) -> Result
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("can't start {}: {e}", agent.program()))?;
+        .map_err(|e| format!("can't start {}: {e}", program.display()))?;
     let mut stderr = child.stderr.take();
     let errors = std::thread::spawn(move || {
         let mut text = String::new();

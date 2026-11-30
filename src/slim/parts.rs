@@ -96,6 +96,30 @@ impl Breakdown {
     pub fn total(&self) -> usize {
         self.sizes.iter().map(|(_, n)| n).sum()
     }
+
+    /// Puts the skills listed in `text` in place of the ones measured: the desktop app adds
+    /// skills of its own, which its session history records but a measured run doesn't have.
+    pub fn replace_skills(&mut self, text: &str) {
+        let Some((_, list, _)) = skill_list(text) else { return };
+        self.sizes.retain(|(k, _)| *k != Kind::Skills);
+        self.items.retain(|i| i.kind != Kind::Skills);
+        skills(self, list);
+    }
+}
+
+/// `text`, a Claude Code skills list, without the skills in `names`: what it lists once
+/// they're turned off.
+pub fn without_skills(text: &str, names: &[&str]) -> String {
+    text.split_inclusive('\n')
+        .filter(|line| {
+            let name = line
+                .trim()
+                .strip_prefix("- ")
+                .and_then(|entry| entry.split_once(": "))
+                .map(|(name, _)| name);
+            !name.is_some_and(|name| names.contains(&name))
+        })
+        .collect()
 }
 
 fn text_of(value: &Value) -> String {
@@ -225,7 +249,18 @@ fn is_context(text: &str) -> bool {
 /// `otherwise`. A Claude Code reminder can hold several.
 fn context(out: &mut Breakdown, text: &str, otherwise: Kind) {
     let start = text.trim_start();
-    if start.starts_with("<skills_instructions>") || start.contains("skills are available") {
+    // Claude Code lists skills inside a longer block: only the list is the skills'.
+    if !start.starts_with("<skills_instructions>")
+        && let Some((before, list, after)) = skill_list(text)
+    {
+        context(out, before, otherwise);
+        skills(out, list);
+        if !after.trim().is_empty() {
+            context(out, after, otherwise);
+        }
+        return;
+    }
+    if start.starts_with("<skills_instructions>") {
         skills(out, text);
     } else if start.starts_with("# AGENTS.md instructions") {
         let name = start
@@ -241,6 +276,22 @@ fn context(out: &mut Breakdown, text: &str, otherwise: Kind) {
     } else {
         out.add(otherwise, len(text));
     }
+}
+
+/// Claude Code's list of skills in a block of text: `The following skills are available...`,
+/// then one `- name: description` line each. Returns the text before, the list, and after.
+fn skill_list(text: &str) -> Option<(&str, &str, &str)> {
+    let start = text.find("The following skills are available")?;
+    let mut end = start + text[start..].find('\n').map_or(text.len() - start, |n| n + 1);
+    for line in text[end..].split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("- ") {
+            end += line.len();
+        } else {
+            break;
+        }
+    }
+    Some((&text[..start], &text[start..end], &text[end..]))
 }
 
 /// Claude Code puts each instruction file in a reminder: `Contents of /path/CLAUDE.md (...)`.
@@ -314,7 +365,7 @@ fn skills(out: &mut Breakdown, text: &str) {
             {
                 let group = name
                     .split_once(':')
-                    .map_or(String::new(), |(plugin, _)| format!("plugin {plugin}"));
+                    .map_or("no plugin".to_string(), |(plugin, _)| format!("plugin {plugin}"));
                 out.items.push(Item {
                     kind: Kind::Skills,
                     needle: format!("\"skill\":\"{name}\""),
