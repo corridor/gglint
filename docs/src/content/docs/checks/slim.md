@@ -14,19 +14,7 @@ and which of your skills you haven't used lately.
 uvx gglint slim claude   # or: uvx gglint slim codex
 ```
 
-```text
-Claude Code sends 42.1K tokens before your prompt, 21% of its context window.
-
-  sssssssraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-
-  s Your skills         4.3K   30 of 42 unused
-  r Your rules files     708
-  a Claude Code        37.1K   built in
-
-  30 skills weren't used in 30 days, mostly no plugin (12), anthropic-skills (10), superpowers (8).
-  gglint slim claude --unused lists them.
-  gglint slim claude --fix turns them off and saves about 2.7K tokens per request.
-```
+![gglint slim claude in a terminal: Claude Code sends 42.2K tokens before your prompt, 21% of its context window, drawn as a bar split into your skills (4.3K, 30 of 42 unused), your rules files (798) and Claude Code's own (37.1K), then how to list the unused skills and turn them off](/gglint/slim.svg)
 
 It works with Claude Code and Codex, using their `claude` or `codex` command, or the copy that
 comes with the Claude or ChatGPT desktop app. Run it in a repository to include that
@@ -63,18 +51,7 @@ uvx gglint slim claude --fix      # turn them off
 `--fix` measures again with the unused skills off and shows the result before it changes
 anything:
 
-```text
-With 30 unused skills off: 42.1K → 38.9K tokens (-8%).
-
-  sssraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-----
-
-  s Your skills         1.6K
-  r Your rules files     708
-  a Claude Code        36.6K   built in
-  - Saved               3.2K
-
-Turn them off? Nothing is deleted. You can still run each as /name. [y/N]
-```
+![gglint slim claude --fix in a terminal: with 30 unused skills off, 42.2K becomes 39.0K tokens (-8%), drawn as a shorter bar with the 3.2K saved in grey, then the question whether to turn them off](/gglint/slim-fix.svg)
 
 Nothing is deleted or uninstalled. Each skill is turned off in the agent's own user settings:
 

@@ -280,19 +280,7 @@ measures it for Claude Code or Codex, and shows which of your skills you haven't
 uvx gglint slim claude   # or: uvx gglint slim codex
 ```
 
-```text
-Claude Code sends 42.1K tokens before your prompt, 21% of its context window.
-
-  sssssssraaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-
-  s Your skills         4.3K   30 of 42 unused
-  r Your rules files     708
-  a Claude Code        37.1K   built in
-
-  30 skills weren't used in 30 days, mostly no plugin (12), anthropic-skills (10), superpowers (8).
-  gglint slim claude --unused lists them.
-  gglint slim claude --fix turns them off and saves about 2.7K tokens per request.
-```
+<p align="center"><img src="https://raw.githubusercontent.com/corridor/gglint/main/docs/public/slim.svg" alt="gglint slim claude in a terminal: Claude Code sends 42.2K tokens before your prompt, 21% of its context window, drawn as a bar split into your skills (4.3K, 30 of 42 unused), your rules files (798) and Claude Code's own (37.1K), then how to list the unused skills and turn them off" width="100%"></p>
 
 gglint starts the agent once with the prompt `ok` and its API address pointed at a listener on
 `127.0.0.1`. The request meant for the model is kept and answered with an error, so nothing
