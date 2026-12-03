@@ -22,6 +22,25 @@ It works with Claude Code and Codex, using their `claude` or `codex` command, or
 comes with the Claude or ChatGPT desktop app. Run it in a repository to include that
 repository's rules files and MCP servers.
 
+## The Claude app
+
+```sh
+uvx gglint slim claude-desktop
+```
+
+The Claude app's Code tab runs Claude Code with tools and instructions of its own, such as its
+browser and its task list, which the app serves itself. A run of Claude Code on its own doesn't
+send them, so `gglint slim claude` can't see them. Claude Code records each request it sends
+in the session's log instead, and `gglint slim claude-desktop` rebuilds the first request of
+your latest session in the app from it, exactly as it was sent. Nothing is run. It takes the
+latest session in the folder you run it in, or your latest anywhere.
+
+The app's own MCP servers count as built in. Yours are the ones in your Claude Code settings
+(`~/.claude.json` and the project's `.mcp.json`), your plugins' and your claude.ai connectors.
+`--unused`, `--fix` and `--restore` work as they do for `claude`: the app and the command
+share `~/.claude/settings.json`. The logs that hold the request are written by Claude Code
+2.1.308 and later.
+
 ## How it measures
 
 gglint starts the agent once with the prompt `ok` and points the agent's API address at a

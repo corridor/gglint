@@ -4,6 +4,15 @@ All notable changes to gglint are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and gglint follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `gglint slim claude-desktop` shows what the Claude app's Code tab sends before your prompt,
+  with the tools and instructions the app adds to Claude Code. It rebuilds the first request of
+  your latest session in the app from Claude Code's session log, so nothing is run, and counts
+  the app's own MCP servers as built in rather than yours.
+
 ## [0.6.0] - 2026-11-30
 
 `gglint slim` shows what Claude Code or Codex sends with every request before you type

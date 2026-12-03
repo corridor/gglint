@@ -509,3 +509,82 @@ fn unused_lists_each_unused_skill_with_its_plugin_and_cost() {
         .contains("\n  gglint slim codex --unused lists them.\n")
     );
 }
+
+/// A Claude app session log: its first request recorded as a shape, blobs and references,
+/// with a later request after it.
+fn desktop_log(entrypoint: &str) -> String {
+    let lines = [
+        json!({ "type": "user", "entrypoint": entrypoint, "cwd": "/repo" }),
+        json!({ "type": "api-request-shape", "shapeHash": "s1", "shape": {
+            "system": [{ "type": "text", "text": "You are Claude Code." }],
+            "tools": [
+                { "name": "Bash", "description": "Run a command" },
+                { "name": "mcp__ccd_turn__wrap_up", "description": "The app's own" },
+                { "name": "mcp__github__create_issue", "description": "Open an issue" },
+                { "name": "mcp__1a59c906-04da-521d-bda7-7f71b9f9e01c__guide", "description": "A connector" },
+                { "name": "mcp__plugin_tools_x__run", "description": "A plugin's" }
+            ]
+        }}),
+        json!({ "type": "api-request-blob", "hash": "b1", "message": { "role": "user", "content": [
+            { "type": "text", "text": "<system-reminder>\nContents of /repo/CLAUDE.md (project):\n\nBe brief.\n</system-reminder>" },
+            { "type": "text", "text": "ok" }
+        ]}}),
+        json!({ "type": "api-request", "shapeHash": "s1", "keep": 0, "tail": ["b1"],
+            "params": { "model": "claude-opus-5-5", "max_tokens": 1000 } }),
+        json!({ "type": "api-request-blob", "hash": "b2", "message": { "role": "assistant", "content": "Hi" }}),
+        json!({ "type": "api-request", "shapeHash": "s1", "keep": 1, "tail": ["b2"], "params": {} }),
+    ];
+    lines.iter().map(|l| l.to_string() + "\n").collect()
+}
+
+#[test]
+fn the_claude_apps_first_request_is_rebuilt_from_its_session_log() {
+    use gglint::slim::desktop::first_request;
+    let body = first_request(&desktop_log("claude-desktop")).unwrap();
+    assert_eq!(body["model"], "claude-opus-5-5");
+    assert_eq!(body["system"][0]["text"], "You are Claude Code.");
+    assert_eq!(body["tools"].as_array().unwrap().len(), 5);
+    // Only the first request's messages: the later one's aren't before your prompt.
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(split(&body).size(Kind::Prompt), 2);
+    // A session of Claude Code on its own is measured by running it instead.
+    assert!(first_request(&desktop_log("cli")).is_none());
+}
+
+#[test]
+fn the_claude_apps_own_mcp_servers_count_as_built_in() {
+    use gglint::slim::desktop::{first_request, move_app_servers};
+    let dir = TempDir::new();
+    dir.write(".mcp.json", r#"{"mcpServers":{"github":{"command":"gh-mcp"}}}"#);
+    let mut parts = split(&first_request(&desktop_log("claude-desktop")).unwrap());
+    let before = parts.total();
+    move_app_servers(&mut parts, dir.path());
+    let mut servers: Vec<&str> = parts
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Mcp)
+        .map(|i| i.name.as_str())
+        .collect();
+    servers.sort();
+    assert_eq!(
+        servers,
+        ["1a59c906-04da-521d-bda7-7f71b9f9e01c", "github", "plugin_tools_x"]
+    );
+    let yours: usize = parts
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Mcp)
+        .map(|i| i.chars)
+        .sum();
+    assert_eq!(parts.size(Kind::Mcp), yours);
+    assert_eq!(parts.total(), before);
+}
+
+#[test]
+fn claude_codes_folder_for_a_project() {
+    use gglint::slim::desktop::project_folder;
+    assert_eq!(
+        project_folder(std::path::Path::new("/Users/me/my repo.v2")),
+        "-Users-me-my-repo-v2"
+    );
+}

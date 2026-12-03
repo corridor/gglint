@@ -8,7 +8,7 @@
 //!                               find secrets written out in agent config files
 //! gglint hook [install|print] [--tool T] [--with-mcp] [PATH]
 //!                               run gglint before every commit
-//! gglint slim [codex|claude] [--days N] [PATH]
+//! gglint slim [codex|claude|claude-desktop] [--days N] [PATH]
 //!                               what an agent sends with every request, and what to cut
 //! ```
 
@@ -48,6 +48,8 @@ Usage:
                                     you type anything: its own prompt and tools, and your skills,
                                     MCP servers and rules files, with what you haven't used in
                                     30 days (`--days N`). Nothing is sent to the model.
+                                    `claude-desktop` reads what the Claude app's Code tab sent
+                                    in its last session, with the app's own tools.
   gglint slim codex --unused        list the skills you haven't used, with what each one adds
                                     to every request
   gglint slim codex --fix           turn off the skills you haven't used, in Codex's
@@ -619,6 +621,8 @@ fn slim_command(args: &[String]) -> ExitCode {
     let mut save: Option<String> = None;
     let mut overrides: Vec<String> = Vec::new();
     let (mut fix, mut yes, mut restore, mut list) = (false, false, false, false);
+    // `claude-desktop`: the Claude app's Code tab, read from its last session, not measured.
+    let mut desktop = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -658,6 +662,10 @@ fn slim_command(args: &[String]) -> ExitCode {
                 eprintln!("error: unknown option {other:?}; see `gglint --help`");
                 return ExitCode::FAILURE;
             }
+            "claude-desktop" if agent.is_none() => {
+                agent = Some(slim::Agent::Claude);
+                desktop = true;
+            }
             other => match slim::Agent::parse(other) {
                 Some(found) if agent.is_none() => agent = Some(found),
                 _ => path = other.to_string(),
@@ -665,7 +673,9 @@ fn slim_command(args: &[String]) -> ExitCode {
         }
     }
     let Some(agent) = agent else {
-        eprintln!("error: name the agent to measure: `gglint slim codex` or `gglint slim claude`");
+        eprintln!(
+            "error: name the agent to measure: `gglint slim codex`, `gglint slim claude` or `gglint slim claude-desktop`"
+        );
         return ExitCode::FAILURE;
     };
     if restore {
@@ -693,16 +703,28 @@ fn slim_command(args: &[String]) -> ExitCode {
         eprintln!("error: {path} isn't a directory");
         return ExitCode::FAILURE;
     }
-    let progress = Progress::start(&format!("Measuring {}…", agent.display_name()));
-    let measured = slim::measure_with(agent, dir, &overrides);
-    progress.done();
-    let body = match measured {
-        Ok(body) => body,
+    if desktop && !overrides.is_empty() {
+        eprintln!("error: --set needs a run of Claude Code; claude-desktop reads what the app sent last");
+        return ExitCode::FAILURE;
+    }
+    let measured = if desktop {
+        slim::desktop::latest_request(dir)
+    } else {
+        let progress = Progress::start(&format!("Measuring {}…", agent.display_name()));
+        let measured = slim::measure_with(agent, dir, &overrides);
+        progress.done();
+        measured.map(|body| (body, dir.to_path_buf()))
+    };
+    let (body, project) = match measured {
+        Ok(found) => found,
         Err(error) => {
             eprintln!("error: {error}");
             return ExitCode::FAILURE;
         }
     };
+    if desktop && dir.canonicalize().ok().as_deref() != Some(project.as_path()) {
+        println!("From the Claude app's last session, in {}.\n", project.display());
+    }
     if let Some(file) = &save {
         let pretty = serde_json::to_string_pretty(&body).unwrap_or_default();
         if let Err(error) = std::fs::write(file, pretty) {
@@ -711,6 +733,9 @@ fn slim_command(args: &[String]) -> ExitCode {
         }
     }
     let mut breakdown = slim::parts::split(&body);
+    if desktop {
+        slim::desktop::move_app_servers(&mut breakdown, &project);
+    }
     let home = slim::home();
     // As your settings are now: the session it's from may be older than a `--fix`.
     let listed = (agent == slim::Agent::Claude)
@@ -732,9 +757,17 @@ fn slim_command(args: &[String]) -> ExitCode {
         color: !no_color && std::io::IsTerminal::is_terminal(&std::io::stdout()),
         width: terminal_width(),
     };
-    let command = format!("gglint slim {}", agent.program());
+    let command = if desktop {
+        "gglint slim claude-desktop".to_string()
+    } else {
+        format!("gglint slim {}", agent.program())
+    };
     let report = slim::render::Report {
-        agent: agent.display_name(),
+        agent: if desktop {
+            "The Claude app"
+        } else {
+            agent.display_name()
+        },
         command: &command,
         breakdown: &breakdown,
         used_in: usage.as_ref().map(|u| u.used_in.as_slice()),
@@ -755,15 +788,17 @@ fn slim_command(args: &[String]) -> ExitCode {
     let Some(usage) = &usage else {
         return ExitCode::FAILURE;
     };
+    let dir = (!desktop).then_some(dir);
     slim_fix(agent, dir, listed.as_deref(), &report, &usage.used_in, yes, &style)
 }
 
 /// `gglint slim codex --fix`: measures with the unused skills off, shows the result, asks, and
 /// turns them off in Codex's `config.toml`, or Claude Code's `settings.json`. `listed` is the
-/// skills list Claude Code's desktop app sent last.
+/// skills list Claude Code's desktop app sent last. With no `dir` to measure in, for the
+/// Claude app, the request is the one before with those skills left out of its list.
 fn slim_fix(
     agent: slim::Agent,
-    dir: &Path,
+    dir: Option<&Path>,
     listed: Option<&str>,
     report: &slim::render::Report,
     used_in: &[usize],
@@ -789,15 +824,20 @@ fn slim_fix(
             return ExitCode::FAILURE;
         }
     };
-    let progress = Progress::start("Checking the saving…");
-    let measured = slim::measure_with(agent, dir, &[preview]);
-    progress.done();
-    let mut after = match measured {
-        Ok(after) => slim::parts::split(&after),
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
+    let mut after = match dir {
+        Some(dir) => {
+            let progress = Progress::start("Checking the saving…");
+            let measured = slim::measure_with(agent, dir, &[preview]);
+            progress.done();
+            match measured {
+                Ok(after) => slim::parts::split(&after),
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::FAILURE;
+                }
+            }
         }
+        None => report.breakdown.clone(),
     };
     // The desktop app's own skills aren't in a measured run: its list, less the ones off.
     if let Some(listed) = listed {

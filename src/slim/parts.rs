@@ -74,7 +74,7 @@ pub struct Item {
     pub chars: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Breakdown {
     /// Characters in each kind.
     pub sizes: Vec<(Kind, usize)>,
@@ -95,6 +95,15 @@ impl Breakdown {
 
     pub fn total(&self) -> usize {
         self.sizes.iter().map(|(_, n)| n).sum()
+    }
+
+    /// Counts `chars` of `from` as `to` instead.
+    pub fn move_chars(&mut self, from: Kind, to: Kind, chars: usize) {
+        if let Some((_, n)) = self.sizes.iter_mut().find(|(k, _)| *k == from) {
+            *n = n.saturating_sub(chars);
+        }
+        self.sizes.retain(|(_, n)| *n > 0);
+        self.add(to, chars);
     }
 
     /// Puts the skills listed in `text` in place of the ones measured: the desktop app adds
