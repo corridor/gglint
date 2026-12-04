@@ -8,7 +8,7 @@
 //!                               find secrets written out in agent config files
 //! gglint hook [install|print] [--tool T] [--with-mcp] [PATH]
 //!                               run gglint before every commit
-//! gglint slim [codex|claude|claude-desktop] [--days N] [PATH]
+//! gglint slim [codex|claude][-desktop] [--days N] [PATH]
 //!                               what an agent sends with every request, and what to cut
 //! ```
 
@@ -48,8 +48,8 @@ Usage:
                                     you type anything: its own prompt and tools, and your skills,
                                     MCP servers and rules files, with what you haven't used in
                                     30 days (`--days N`). Nothing is sent to the model.
-                                    `claude-desktop` reads what the Claude app's Code tab sent
-                                    in its last session, with the app's own tools.
+                                    `claude-desktop` or `codex-desktop` reads what the Claude
+                                    or ChatGPT app sent in its last session, with its own tools.
   gglint slim codex --unused        list the skills you haven't used, with what each one adds
                                     to every request
   gglint slim codex --fix           turn off the skills you haven't used, in Codex's
@@ -621,7 +621,7 @@ fn slim_command(args: &[String]) -> ExitCode {
     let mut save: Option<String> = None;
     let mut overrides: Vec<String> = Vec::new();
     let (mut fix, mut yes, mut restore, mut list) = (false, false, false, false);
-    // `claude-desktop`: the Claude app's Code tab, read from its last session, not measured.
+    // `claude-desktop`, `codex-desktop`: the agent's app, read from its last session.
     let mut desktop = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -662,19 +662,21 @@ fn slim_command(args: &[String]) -> ExitCode {
                 eprintln!("error: unknown option {other:?}; see `gglint --help`");
                 return ExitCode::FAILURE;
             }
-            "claude-desktop" if agent.is_none() => {
-                agent = Some(slim::Agent::Claude);
-                desktop = true;
+            other => {
+                let app = other.strip_suffix("-desktop");
+                match slim::Agent::parse(app.unwrap_or(other)) {
+                    Some(found) if agent.is_none() => {
+                        agent = Some(found);
+                        desktop = app.is_some();
+                    }
+                    _ => path = other.to_string(),
+                }
             }
-            other => match slim::Agent::parse(other) {
-                Some(found) if agent.is_none() => agent = Some(found),
-                _ => path = other.to_string(),
-            },
         }
     }
     let Some(agent) = agent else {
         eprintln!(
-            "error: name the agent to measure: `gglint slim codex`, `gglint slim claude` or `gglint slim claude-desktop`"
+            "error: name the agent to measure: `gglint slim codex` or `gglint slim claude`, or its app: `codex-desktop`, `claude-desktop`"
         );
         return ExitCode::FAILURE;
     };
@@ -704,11 +706,11 @@ fn slim_command(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     if desktop && !overrides.is_empty() {
-        eprintln!("error: --set needs a run of Claude Code; claude-desktop reads what the app sent last");
+        eprintln!("error: --set needs a run of the agent; for its app, gglint reads what the app sent last");
         return ExitCode::FAILURE;
     }
     let measured = if desktop {
-        slim::desktop::latest_request(dir)
+        slim::desktop::latest_request(agent, dir)
     } else {
         let progress = Progress::start(&format!("Measuring {}…", agent.display_name()));
         let measured = slim::measure_with(agent, dir, &overrides);
@@ -723,7 +725,7 @@ fn slim_command(args: &[String]) -> ExitCode {
         }
     };
     if desktop && dir.canonicalize().ok().as_deref() != Some(project.as_path()) {
-        println!("From the Claude app's last session, in {}.\n", project.display());
+        println!("From the app's last session, in {}.\n", project.display());
     }
     if let Some(file) = &save {
         let pretty = serde_json::to_string_pretty(&body).unwrap_or_default();
@@ -733,8 +735,16 @@ fn slim_command(args: &[String]) -> ExitCode {
         }
     }
     let mut breakdown = slim::parts::split(&body);
+    // The app's MCP servers are those a run of the agent, with only your settings, doesn't have.
     if desktop {
-        slim::desktop::move_app_servers(&mut breakdown, &project);
+        let at = if project.is_dir() { project.as_path() } else { dir };
+        let progress = Progress::start(&format!("Measuring {} with your settings…", agent.display_name()));
+        let yours = slim::measure(agent, at);
+        progress.done();
+        match yours {
+            Ok(yours) => slim::desktop::move_app_servers(&mut breakdown, &slim::parts::split(&yours)),
+            Err(error) => eprintln!("warning: all MCP tools count as yours, as {error}"),
+        }
     }
     let home = slim::home();
     // As your settings are now: the session it's from may be older than a `--fix`.
@@ -757,14 +767,14 @@ fn slim_command(args: &[String]) -> ExitCode {
         color: !no_color && std::io::IsTerminal::is_terminal(&std::io::stdout()),
         width: terminal_width(),
     };
-    let command = if desktop {
-        "gglint slim claude-desktop".to_string()
-    } else {
-        format!("gglint slim {}", agent.program())
-    };
+    let command = format!(
+        "gglint slim {}{}",
+        agent.program(),
+        if desktop { "-desktop" } else { "" }
+    );
     let report = slim::render::Report {
         agent: if desktop {
-            "The Claude app"
+            agent.app_name()
         } else {
             agent.display_name()
         },
@@ -794,8 +804,8 @@ fn slim_command(args: &[String]) -> ExitCode {
 
 /// `gglint slim codex --fix`: measures with the unused skills off, shows the result, asks, and
 /// turns them off in Codex's `config.toml`, or Claude Code's `settings.json`. `listed` is the
-/// skills list Claude Code's desktop app sent last. With no `dir` to measure in, for the
-/// Claude app, the request is the one before with those skills left out of its list.
+/// skills list Claude Code's desktop app sent last. With no `dir` to measure in, for an app,
+/// the request is the one before with those skills left out.
 fn slim_fix(
     agent: slim::Agent,
     dir: Option<&Path>,
@@ -837,7 +847,7 @@ fn slim_fix(
                 }
             }
         }
-        None => report.breakdown.clone(),
+        None => report.breakdown.without(&unused),
     };
     // The desktop app's own skills aren't in a measured run: its list, less the ones off.
     if let Some(listed) = listed {

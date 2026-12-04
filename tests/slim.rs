@@ -512,7 +512,7 @@ fn unused_lists_each_unused_skill_with_its_plugin_and_cost() {
 
 /// A Claude app session log: its first request recorded as a shape, blobs and references,
 /// with a later request after it.
-fn desktop_log(entrypoint: &str) -> String {
+fn claude_app_log(entrypoint: &str) -> String {
     let lines = [
         json!({ "type": "user", "entrypoint": entrypoint, "cwd": "/repo" }),
         json!({ "type": "api-request-shape", "shapeHash": "s1", "shape": {
@@ -520,9 +520,7 @@ fn desktop_log(entrypoint: &str) -> String {
             "tools": [
                 { "name": "Bash", "description": "Run a command" },
                 { "name": "mcp__ccd_turn__wrap_up", "description": "The app's own" },
-                { "name": "mcp__github__create_issue", "description": "Open an issue" },
-                { "name": "mcp__1a59c906-04da-521d-bda7-7f71b9f9e01c__guide", "description": "A connector" },
-                { "name": "mcp__plugin_tools_x__run", "description": "A plugin's" }
+                { "name": "mcp__github__create_issue", "description": "Open an issue" }
             ]
         }}),
         json!({ "type": "api-request-blob", "hash": "b1", "message": { "role": "user", "content": [
@@ -537,54 +535,76 @@ fn desktop_log(entrypoint: &str) -> String {
     lines.iter().map(|l| l.to_string() + "\n").collect()
 }
 
+/// A ChatGPT app session log: Codex's input items, then the model's answer and a second turn.
+fn codex_app_log(originator: &str) -> String {
+    let item = |payload: serde_json::Value| json!({ "type": "response_item", "payload": payload });
+    let lines = [
+        json!({ "type": "session_meta", "payload": { "cwd": "/repo", "originator": originator } }),
+        item(json!({ "type": "additional_tools", "role": "developer", "tools": [
+            { "name": "functions", "tools": [{ "name": "exec", "description": "Run a command" }] },
+            { "name": "mcp__cua_repl", "tools": [{ "name": "run", "description": "The app's own" }] }
+        ]})),
+        item(
+            json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "You are Codex." }] }),
+        ),
+        json!({ "type": "turn_context", "payload": { "model": "gpt-6" } }),
+        item(json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "ok" }] })),
+        item(json!({ "type": "reasoning", "summary": [] })),
+        item(json!({ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "Hi" }] })),
+        item(json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "more" }] })),
+    ];
+    lines.iter().map(|l| l.to_string() + "\n").collect()
+}
+
 #[test]
-fn the_claude_apps_first_request_is_rebuilt_from_its_session_log() {
+fn an_apps_first_request_is_rebuilt_from_its_session_log() {
     use gglint::slim::desktop::first_request;
-    let body = first_request(&desktop_log("claude-desktop")).unwrap();
-    assert_eq!(body["model"], "claude-opus-5-5");
-    assert_eq!(body["system"][0]["text"], "You are Claude Code.");
-    assert_eq!(body["tools"].as_array().unwrap().len(), 5);
+    let claude = first_request(Agent::Claude, &claude_app_log("claude-desktop")).unwrap();
+    assert_eq!(claude["model"], "claude-opus-5-5");
+    assert_eq!(claude["system"][0]["text"], "You are Claude Code.");
+    assert_eq!(claude["tools"].as_array().unwrap().len(), 3);
     // Only the first request's messages: the later one's aren't before your prompt.
-    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
-    assert_eq!(split(&body).size(Kind::Prompt), 2);
-    // A session of Claude Code on its own is measured by running it instead.
-    assert!(first_request(&desktop_log("cli")).is_none());
+    assert_eq!(claude["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(split(&claude).size(Kind::Prompt), 2);
+
+    let codex = first_request(Agent::Codex, &codex_app_log("Codex Desktop")).unwrap();
+    assert_eq!(codex["model"], "gpt-6");
+    assert_eq!(codex["input"].as_array().unwrap().len(), 3);
+    assert_eq!(split(&codex).size(Kind::Prompt), 2);
+
+    // A session the agent's command started is measured by running it instead.
+    assert!(first_request(Agent::Claude, &claude_app_log("cli")).is_none());
+    assert!(first_request(Agent::Codex, &codex_app_log("codex-tui")).is_none());
 }
 
 #[test]
-fn the_claude_apps_own_mcp_servers_count_as_built_in() {
+fn mcp_servers_only_the_app_starts_count_as_the_apps() {
     use gglint::slim::desktop::{first_request, move_app_servers};
-    let dir = TempDir::new();
-    dir.write(".mcp.json", r#"{"mcpServers":{"github":{"command":"gh-mcp"}}}"#);
-    let mut parts = split(&first_request(&desktop_log("claude-desktop")).unwrap());
-    let before = parts.total();
-    move_app_servers(&mut parts, dir.path());
-    let mut servers: Vec<&str> = parts
-        .items
-        .iter()
-        .filter(|i| i.kind == Kind::Mcp)
-        .map(|i| i.name.as_str())
-        .collect();
-    servers.sort();
+    let servers = |parts: &gglint::slim::parts::Breakdown| -> Vec<String> {
+        parts
+            .items
+            .iter()
+            .filter(|i| i.kind == Kind::Mcp)
+            .map(|i| i.name.clone())
+            .collect()
+    };
+    let mut app = split(&first_request(Agent::Claude, &claude_app_log("claude-desktop")).unwrap());
+    let yours = split(&json!({ "tools": [{ "name": "mcp__github__create_issue", "description": "Open an issue" }] }));
+    let before = app.total();
+    move_app_servers(&mut app, &yours);
+    assert_eq!(servers(&app), ["github"]);
     assert_eq!(
-        servers,
-        ["1a59c906-04da-521d-bda7-7f71b9f9e01c", "github", "plugin_tools_x"]
+        app.size(Kind::Mcp),
+        app.items
+            .iter()
+            .filter(|i| i.kind == Kind::Mcp)
+            .map(|i| i.chars)
+            .sum::<usize>()
     );
-    let yours: usize = parts
-        .items
-        .iter()
-        .filter(|i| i.kind == Kind::Mcp)
-        .map(|i| i.chars)
-        .sum();
-    assert_eq!(parts.size(Kind::Mcp), yours);
-    assert_eq!(parts.total(), before);
-}
+    assert_eq!(app.total(), before);
 
-#[test]
-fn claude_codes_folder_for_a_project() {
-    use gglint::slim::desktop::project_folder;
-    assert_eq!(
-        project_folder(std::path::Path::new("/Users/me/my repo.v2")),
-        "-Users-me-my-repo-v2"
-    );
+    let mut app = split(&first_request(Agent::Codex, &codex_app_log("Codex Desktop")).unwrap());
+    move_app_servers(&mut app, &split(&json!({ "input": [] })));
+    assert!(servers(&app).is_empty());
+    assert_eq!(app.size(Kind::Mcp), 0);
 }

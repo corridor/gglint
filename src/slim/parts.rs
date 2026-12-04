@@ -97,13 +97,29 @@ impl Breakdown {
         self.sizes.iter().map(|(_, n)| n).sum()
     }
 
+    /// This breakdown without `items`.
+    pub fn without(&self, items: &[&Item]) -> Breakdown {
+        let mut out = self.clone();
+        for item in items {
+            if let Some(at) = out.items.iter().position(|i| i == *item) {
+                out.items.remove(at);
+                if let Some((_, n)) = out.sizes.iter_mut().find(|(k, _)| *k == item.kind) {
+                    *n = n.saturating_sub(item.chars);
+                }
+            }
+        }
+        out
+    }
+
     /// Counts `chars` of `from` as `to` instead.
     pub fn move_chars(&mut self, from: Kind, to: Kind, chars: usize) {
         if let Some((_, n)) = self.sizes.iter_mut().find(|(k, _)| *k == from) {
             *n = n.saturating_sub(chars);
         }
         self.sizes.retain(|(_, n)| *n > 0);
-        self.add(to, chars);
+        if chars > 0 {
+            self.add(to, chars);
+        }
     }
 
     /// Puts the skills listed in `text` in place of the ones measured: the desktop app adds

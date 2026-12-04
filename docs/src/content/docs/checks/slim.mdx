@@ -22,24 +22,23 @@ It works with Claude Code and Codex, using their `claude` or `codex` command, or
 comes with the Claude or ChatGPT desktop app. Run it in a repository to include that
 repository's rules files and MCP servers.
 
-## The Claude app
+## The Claude and ChatGPT apps
 
 ```sh
-uvx gglint slim claude-desktop
+uvx gglint slim claude-desktop   # or: uvx gglint slim codex-desktop
 ```
 
-The Claude app's Code tab runs Claude Code with tools and instructions of its own, such as its
-browser and its task list, which the app serves itself. A run of Claude Code on its own doesn't
-send them, so `gglint slim claude` can't see them. Claude Code records each request it sends
-in the session's log instead, and `gglint slim claude-desktop` rebuilds the first request of
-your latest session in the app from it, exactly as it was sent. Nothing is run. It takes the
-latest session in the folder you run it in, or your latest anywhere.
+The Claude app's Code tab and the ChatGPT app's Codex run the agent with tools and
+instructions of their own, such as a browser or a task list, which a run of the agent's
+command doesn't send. But the agent records what it sends in each session's log: Claude Code
+since 2.1.308, and Codex in its rollouts. gglint rebuilds the first request of your latest
+session in the app from that, as it was sent, taking the latest session in the folder you run
+it in, or your latest anywhere.
 
-The app's own MCP servers count as built in. Yours are the ones in your Claude Code settings
-(`~/.claude.json` and the project's `.mcp.json`), your plugins' and your claude.ai connectors.
-`--unused`, `--fix` and `--restore` work as they do for `claude`: the app and the command
-share `~/.claude/settings.json`. The logs that hold the request are written by Claude Code
-2.1.308 and later.
+To tell the app's MCP servers from yours, gglint also runs the agent's command once, as
+`gglint slim claude` or `codex` does, with only your settings. A server in both is yours; one
+only the app sends is the app's, and counts as built in. `--unused`, `--fix` and `--restore`
+work as they do for the command, as the app and the command share their settings.
 
 ## How it measures
 

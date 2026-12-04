@@ -8,10 +8,16 @@ All notable changes to gglint are recorded in this file. The format follows
 
 ### Added
 
-- `gglint slim claude-desktop` shows what the Claude app's Code tab sends before your prompt,
-  with the tools and instructions the app adds to Claude Code. It rebuilds the first request of
-  your latest session in the app from Claude Code's session log, so nothing is run, and counts
-  the app's own MCP servers as built in rather than yours.
+- `gglint slim claude-desktop` and `gglint slim codex-desktop` show what the Claude app's Code
+  tab and the ChatGPT app's Codex send before your prompt, with the tools and instructions each
+  app adds. gglint rebuilds the first request of your latest session in the app from the
+  agent's session log, and counts an MCP server as the app's when a run of the agent's
+  command, with only your settings, doesn't start it.
+
+### Fixed
+
+- `gglint slim claude` took the skills list from the last one in a session's log, which can
+  hold only the skills added since the session started. It now takes the session's full list.
 
 ## [0.6.0] - 2026-11-30
 
