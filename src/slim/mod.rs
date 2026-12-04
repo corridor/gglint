@@ -7,6 +7,7 @@
 //! request into what the agent adds and what your setup adds, and `usage` reads the agent's
 //! own session logs to see which skills and MCP servers you've used.
 
+pub mod desktop;
 pub mod fix;
 pub mod parts;
 pub mod render;

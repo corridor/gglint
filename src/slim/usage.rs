@@ -26,7 +26,7 @@ pub fn log_dir(agent: Agent, home: &Path) -> PathBuf {
 }
 
 /// The session logs changed in the last `days` days.
-fn recent_logs(dir: &Path, days: u64) -> Vec<PathBuf> {
+pub(crate) fn recent_logs(dir: &Path, days: u64) -> Vec<PathBuf> {
     let since = SystemTime::now() - Duration::from_secs(days * 86_400);
     let mut found = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -116,6 +116,10 @@ pub fn latest_claude_skills(home: &Path) -> Option<String> {
                 return None;
             }
             let entry: serde_json::Value = serde_json::from_slice(line).ok()?;
+            // A later list in a session holds only the skills added since.
+            if entry.pointer("/attachment/isInitial") == Some(&serde_json::Value::Bool(false)) {
+                return None;
+            }
             entry
                 .get("rendered")?
                 .as_array()?
