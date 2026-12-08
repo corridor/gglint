@@ -4,6 +4,24 @@ All notable changes to gglint are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and gglint follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-08
+
+`gglint slim claude-desktop` and `gglint slim codex-desktop` show what the Claude and ChatGPT
+apps send before your prompt, with the tools and instructions each app adds.
+
+### Added
+
+- `gglint slim claude-desktop` and `gglint slim codex-desktop` show what the Claude app's Code
+  tab and the ChatGPT app's Codex send before your prompt, with the tools and instructions each
+  app adds. gglint rebuilds the first request of your latest session in the app from the
+  agent's session log, and counts an MCP server as the app's when a run of the agent's
+  command, with only your settings, doesn't start it. Your claude.ai connectors stay yours.
+
+### Fixed
+
+- `gglint slim claude` took the skills list from the last one in a session's log, which can
+  hold only the skills added since the session started. It now takes the session's full list.
+
 ## [0.6.0] - 2026-11-30
 
 `gglint slim` shows what Claude Code or Codex sends with every request before you type
@@ -308,6 +326,7 @@ First release.
 - Wheels for Linux (x86_64 and aarch64, glibc and musl), macOS (Intel and Apple silicon) and
   Windows (x64 and ARM64).
 
+[0.7.0]: https://github.com/corridor/gglint/releases/tag/v0.7.0
 [0.6.0]: https://github.com/corridor/gglint/releases/tag/v0.6.0
 [0.5.1]: https://github.com/corridor/gglint/releases/tag/v0.5.1
 [0.5.0]: https://github.com/corridor/gglint/releases/tag/v0.5.0

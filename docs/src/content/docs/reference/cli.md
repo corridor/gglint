@@ -9,6 +9,7 @@ gglint mcp     --servers [PATH]
 gglint secrets [--fix] [--staged] [--format FORMAT] [PATH | FILE...]
 gglint hook    [install | print] [--tool NAME] [--with-mcp] [PATH]
 gglint slim    claude | codex [--unused | --fix [--yes] | --restore] [--days N] [PATH]
+gglint slim    claude-desktop | codex-desktop [--unused | --fix [--yes] | --restore] [--days N] [PATH]
 ```
 
 `PATH` is the root of the repository, and defaults to where you are. `mcp`, `secrets` and `hook`
@@ -54,6 +55,10 @@ Sets up a check [before every commit](/gglint/guides/pre-commit/).
 Measures [what Claude Code or Codex sends](/gglint/checks/slim/) with every request before you
 type anything, and which of your skills you haven't used. It exits with `0` once it has
 measured, whatever it found, and `1` if it couldn't start the agent.
+
+`claude-desktop` and `codex-desktop` show what the Claude app's Code tab or the ChatGPT app's
+Codex sends instead, with the app's own tools, rebuilt from your latest session in the app. They
+exit with `1` if the app has no session to read.
 
 | Option        | What it does                                                          |
 | ------------- | --------------------------------------------------------------------- |
