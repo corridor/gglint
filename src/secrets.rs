@@ -223,12 +223,11 @@ const SENSITIVE_PAIRS: &[(&str, &str)] = &[
     ("auth", "key"),
 ];
 
-/// Words that say the value names or locates a credential, or sets how one is handled,
-/// instead of being one: `bearer_token_env_var = "GITHUB_TOKEN"`, `tokenFile`,
-/// `SKIP_CREDENTIAL_OVERWRITE`.
+/// Words that say the value names or locates a credential instead of being one:
+/// `bearer_token_env_var = "GITHUB_TOKEN"`, `tokenFile`.
 const REFERENCE_WORDS: &[&str] = &[
     "env", "var", "vars", "file", "path", "url", "uri", "endpoint", "header", "headers", "name", "type", "helper",
-    "command", "cmd", "skip", "enable", "disable",
+    "command", "cmd",
 ];
 
 /// Keys under which an agent reads a command, arguments or a URL, where it writes an
@@ -377,8 +376,12 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
             return;
         };
         let value = &line[start..end];
+        // An unquoted value ends at a comma, so `A=x,y` is seen as `x` before `,y`.
+        let listed = line[end..].starts_with(',') && line[end + 1..].starts_with(|c: char| c.is_ascii_alphanumeric());
         if !is_reference(value)
             && !placeholder(value)
+            && !listed
+            && !is_list(value)
             && credential_like(value)
             && beyond_words(value)
             && !looks_like_code(value)
@@ -396,14 +399,25 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
             continue;
         }
         let mut at = colon + 1 + gap;
-        if let Some(scheme) = ["Bearer ", "Basic ", "Token "].iter().find(|scheme| {
+        let scheme = ["Bearer ", "Basic ", "Token "].iter().find(|scheme| {
             line[at..]
                 .get(..scheme.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
-        }) {
-            at += scheme.len();
-        }
-        accept(&line[start..colon], &|| command_value(line, at));
+        });
+        let shortest = match scheme {
+            Some(scheme) => {
+                at += scheme.len();
+                if scheme.starts_with("Basic") {
+                    0
+                } else {
+                    MIN_BEARER_TOKEN
+                }
+            }
+            None => 0,
+        };
+        accept(&line[start..colon], &|| {
+            command_value(line, at).filter(|&(start, end)| end - start >= shortest)
+        });
     }
 
     // A variable set for a command: `PGPASSWORD=… psql`, `export API_TOKEN=…`.
@@ -465,13 +479,12 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
     found
 }
 
-/// Text that stands in for a secret in documentation and templates: one with a marker such as
-/// `your` or `abc123`, or a word for a credential with digits, `token123`.
+/// Text that stands in for a secret in documentation and templates, or is cut short there:
+/// `your-api-key`, `cal_live_abc123...`.
 fn placeholder(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let distinct: BTreeSet<char> = text.chars().collect();
     distinct.len() < 5
-        || SENSITIVE_WORDS.contains(&lower.trim_end_matches(|c: char| c.is_ascii_digit()))
         || [
             "your",
             "example",
@@ -486,7 +499,7 @@ fn placeholder(text: &str) -> bool {
             "replace",
             "<",
             "1234567890",
-            "abc123",
+            "...",
         ]
         .iter()
         .any(|marker| lower.contains(marker))
@@ -498,6 +511,18 @@ fn placeholder(text: &str) -> bool {
 /// of the text, as passwords have them.
 fn is_reference(value: &str) -> bool {
     value.contains("${") || value.contains("{env:") || value.contains("{file:") || value.starts_with(['$', '%'])
+}
+
+/// The fewest characters in a token after `Bearer ` or `Token `: those are generated, so a
+/// shorter one, `Bearer token123`, is an example.
+const MIN_BEARER_TOKEN: usize = 16;
+
+/// Whether `value` is a list of names, `zohoOAuth2Api,salesforceOAuth2Api`, as a setting about
+/// credentials holds, rather than a credential.
+fn is_list(value: &str) -> bool {
+    let mut parts = value.split(',');
+    value.contains(',')
+        && parts.all(|part| part.len() > 2 && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
 }
 
 /// Whether `value` looks like a credential: long enough, no spaces, and not made of a
@@ -833,15 +858,22 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
                 if !names_a_credential(pair.key) {
                     continue;
                 }
-                let (offset, credential) = ["Bearer ", "Basic ", "Token "]
+                let (offset, credential, shortest) = ["Bearer ", "Basic ", "Token "]
                     .iter()
                     .find_map(|scheme| {
                         pair.value
                             .get(..scheme.len())
                             .filter(|head| head.eq_ignore_ascii_case(scheme))
-                            .map(|_| (scheme.len(), &pair.value[scheme.len()..]))
+                            .map(|_| {
+                                let shortest = if scheme.starts_with("Basic") {
+                                    0
+                                } else {
+                                    MIN_BEARER_TOKEN
+                                };
+                                (scheme.len(), &pair.value[scheme.len()..], shortest)
+                            })
                     })
-                    .unwrap_or((0, pair.value));
+                    .unwrap_or((0, pair.value, 0));
                 // The credential is what's judged, as in a command line: `Bearer $TOKEN` reads
                 // the environment as surely as `$TOKEN` does.
                 if is_reference(credential)
@@ -849,6 +881,8 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
                     || looks_like_path(credential)
                     || names_a_variable(credential)
                     || placeholder(credential)
+                    || is_list(credential)
+                    || credential.len() < shortest
                     || !credential_like(credential)
                 {
                     continue;
@@ -945,8 +979,19 @@ fn agent_file_in(path: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
-/// Folders a repository keeps others' code or build output in, skipped by the walk outside git.
-const NOT_AGENT_FOLDERS: &[&str] = &[".git", "node_modules", "target", "vendor", "dist", "build"];
+/// Folders a repository keeps others' code or build output in, which no walk enters: a skill
+/// can install its own dependencies inside an agent folder.
+const NOT_AGENT_FOLDERS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "vendor",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
 
 /// The files under `directory`, relative to `root`, at any depth, without following links to
 /// folders. `skip` folders aren't entered.
@@ -1009,7 +1054,7 @@ fn known_files(root: &Path) -> BTreeSet<PathBuf> {
             .map(PathBuf::from),
     );
     for (folder, _) in agent_files::folder_paths() {
-        walk(root, Path::new(&folder), &[], &mut found);
+        walk(root, Path::new(&folder), NOT_AGENT_FOLDERS, &mut found);
     }
     found.retain(|relative| is_agent_file(relative) && root.join(relative).is_file());
     found
@@ -1467,16 +1512,29 @@ mod tests {
         // From skills in real repositories: placeholders and a setting named for credentials.
         for text in [
             "Authorization: Bearer cal_live_abc123xyz...",
-            "  -H \"Authorization: Bearer cal_live_abc123xyz789\" \\",
             "   export CAL_API_KEY=\"cal_live_abc123...\"",
             "  -H \"Authorization: Bearer token123\" \\",
-            "export DB_PASSWORD=password123",
             " * @example `N8N_SKIP_CREDENTIAL_OVERWRITE=zohoOAuth2Api,salesforceOAuth2Api`",
         ] {
             assert!(scan_text(text, false).is_empty(), "{text}");
         }
-        // A password written out is still one.
-        assert_eq!(scan_text("N8N_EVAL_PASSWORD=PlaywrightTest123", false).len(), 1);
+        // A password written out is still one, whatever it looks like.
+        for text in [
+            "N8N_EVAL_PASSWORD=PlaywrightTest123",
+            "PGPASSWORD=Zx9abc123Qw7Lm psql",
+            "DB_PASSWORD=Secret123",
+            "mysql -pPassword2024",
+            "export SKIP_AUTH_TOKEN=Zx9Qw7LmKp2Vb",
+            "  -H \"Authorization: Bearer Zx9Qw7LmKp2VbRt5Yc3Nd\" \\",
+        ] {
+            assert_eq!(scan_text(text, false).len(), 1, "{text}");
+        }
+        for text in [
+            "\"API_TOKEN\": \"Abc123Xyz789Qwe\"",
+            "\"DATABASE_URL\": \"postgres://admin:Kq7abc123vXp@db.prod.internal\"",
+        ] {
+            assert_eq!(scan_text(text, true).len(), 1, "{text}");
+        }
     }
 
     #[test]

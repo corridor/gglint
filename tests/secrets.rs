@@ -393,6 +393,25 @@ fn a_secret_in_an_ignored_file_is_a_warning_that_doesnt_fail() {
 }
 
 #[test]
+fn skips_dependencies_installed_inside_an_agent_folder() {
+    let dir = TempDir::new();
+    git(&dir, &["init", "-q"]);
+    dir.write(".gitignore", "node_modules/\n.venv/\n");
+    dir.write(".claude/skills/pdf/SKILL.md", "Read PDFs.\n");
+    for folder in ["node_modules/lib", ".venv/lib"] {
+        dir.write(
+            &format!(".claude/skills/pdf/{folder}/index.md"),
+            format!("key: {}\n", token()),
+        );
+    }
+
+    let (code, stdout) = lines(&dir, &[]);
+
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
+}
+
+#[test]
 fn a_secret_in_a_gitignored_file_says_so_and_codex_gets_its_own_advice() {
     let dir = TempDir::new();
     let status = Command::new("git")
