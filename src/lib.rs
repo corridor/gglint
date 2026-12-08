@@ -4,6 +4,7 @@
 //! and Gemini CLI, compares the MCP servers each one is set up to use, and adds the servers
 //! missing from a config file. The `gglint` command (`main.rs`) is a thin layer over it.
 
+pub mod agent_files;
 pub mod harness;
 pub mod hook;
 pub mod report;

@@ -57,15 +57,6 @@ pub(super) struct Agent {
     /// A file it reads instead of its own while that one exists, so its own file's servers
     /// aren't its servers then.
     pub read_instead: Option<&'static str>,
-    /// Its other files that can hold a secret, relative to the root: instructions, and
-    /// settings and hooks that hold commands. `gglint secrets` reads them with `files`.
-    pub other_files: &'static [&'static str],
-    /// Directories of its rules, commands, agents and hooks, relative to the root: `gglint
-    /// secrets` reads the files in them.
-    pub rule_directories: &'static [&'static str],
-    /// Its files meant for one person's machine and never for git, which its docs say to keep
-    /// out of it, and what each one is.
-    pub personal_files: &'static [(&'static str, &'static str)],
     /// Files it reads servers from too that gglint can't read, such as Crush's `crushrc`, a
     /// shell script. When one is there, its config file says so.
     pub unreadable_files: &'static [&'static str],
@@ -147,16 +138,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["CLAUDE.md", ".claude/settings.json"],
-        rule_directories: &[".claude/commands", ".claude/agents"],
-        personal_files: &[
-            (
-                ".claude/settings.local.json",
-                "Claude Code's personal settings, where it saves the commands you allow, secrets and all",
-            ),
-            ("CLAUDE.local.md", "Claude Code's personal notes for this project"),
-            (".claude/.credentials.json", "Claude Code's login"),
-        ],
         unreadable_files: &[],
     },
     Agent {
@@ -179,9 +160,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["AGENTS.md"],
-        rule_directories: &[],
-        personal_files: &[(".codex/auth.json", "Codex's login")],
         unreadable_files: &[],
     },
     Agent {
@@ -204,10 +182,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        // `cli.json` holds the commands Cursor's CLI may run.
-        other_files: &[".cursorrules", ".cursor/cli.json"],
-        rule_directories: &[".cursor/rules", ".cursor/commands"],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -230,15 +204,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["AGENTS.md"],
-        // The singular names are older, and still read.
-        rule_directories: &[
-            ".opencode/agents",
-            ".opencode/agent",
-            ".opencode/commands",
-            ".opencode/command",
-        ],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -263,9 +228,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["AGENTS.md", "AGENT.md"],
-        rule_directories: &[],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -290,10 +252,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &[],
-        // `.agent` is the older name, and still read.
-        rule_directories: &[".agents/rules", ".agents/workflows", ".agent/rules", ".agent/workflows"],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -320,18 +278,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &[],
-        // Its models can hold an `apiKey`.
-        rule_directories: &[
-            ".continue/mcpServers",
-            ".continue/models",
-            ".continue/rules",
-            ".continue/prompts",
-        ],
-        personal_files: &[(
-            ".continue/.env",
-            "Continue's secrets file, which `${{ secrets.NAME }}` reads",
-        )],
         unreadable_files: &[],
     },
     Agent {
@@ -357,16 +303,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[Harness::ClaudeCode],
         servers_at_top: true,
         read_instead: Some(".mcp.json"),
-        other_files: &[
-            ".github/copilot-instructions.md",
-            "AGENTS.md",
-            ".github/copilot/settings.json",
-        ],
-        rule_directories: &[".github/instructions", ".github/hooks"],
-        personal_files: &[(
-            ".github/copilot/settings.local.json",
-            "Copilot CLI's personal settings for this repository",
-        )],
         unreadable_files: &[],
     },
     Agent {
@@ -393,10 +329,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        // `crushrc` is a shell script, which can set API keys.
-        other_files: &["AGENTS.md", "CRUSH.md", ".crushrc", "crushrc"],
-        rule_directories: &[],
-        personal_files: &[],
         unreadable_files: &[".crushrc", "crushrc"],
     },
     Agent {
@@ -420,13 +352,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        // `settings.json` can list the commands Droid may run.
-        other_files: &["AGENTS.md", ".factory/settings.json"],
-        rule_directories: &[".factory/droids", ".factory/commands"],
-        personal_files: &[(
-            ".factory/settings.local.json",
-            "Factory Droid's personal settings for this project",
-        )],
         unreadable_files: &[],
     },
     Agent {
@@ -451,12 +376,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["GEMINI.md"],
-        rule_directories: &[".gemini/commands"],
-        personal_files: &[(
-            ".gemini/.env",
-            "Gemini CLI's environment file, where its docs put your API key",
-        )],
         unreadable_files: &[],
     },
     Agent {
@@ -480,9 +399,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &[],
-        rule_directories: &[".junie"],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -510,9 +426,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["AGENTS.md"],
-        rule_directories: &[],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -537,9 +450,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["AGENTS.md"],
-        rule_directories: &[],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -563,10 +473,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &[],
-        // Hooks run commands.
-        rule_directories: &[".kiro/steering", ".kiro/hooks"],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -592,9 +498,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["AGENTS.md"],
-        rule_directories: &[".vibe/agents"],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -620,12 +523,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[Harness::ClaudeCode],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["AGENTS.md"],
-        rule_directories: &[],
-        personal_files: &[(
-            ".qoder/settings.local.json",
-            "Qoder's personal settings, where it saves the commands you allow",
-        )],
         unreadable_files: &[],
     },
     Agent {
@@ -649,12 +546,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &["QWEN.md"],
-        rule_directories: &[".qwen/commands"],
-        personal_files: &[(
-            ".qwen/.env",
-            "Qwen Code's environment file, where its docs put your API key",
-        )],
         unreadable_files: &[],
     },
     Agent {
@@ -679,9 +570,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &[],
-        rule_directories: &[".trae/rules"],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -706,9 +594,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &[".github/copilot-instructions.md", "AGENTS.md"],
-        rule_directories: &[".github/instructions", ".github/prompts"],
-        personal_files: &[],
         unreadable_files: &[],
     },
     Agent {
@@ -734,9 +619,6 @@ pub(super) const AGENTS: &[Agent] = &[
         also_reads: &[],
         servers_at_top: false,
         read_instead: None,
-        other_files: &[".rules", "AGENTS.md"],
-        rule_directories: &[],
-        personal_files: &[],
         unreadable_files: &[],
     },
 ];

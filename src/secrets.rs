@@ -17,59 +17,17 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::harness::{HARNESSES, Harness, Location, ignored_by_git};
+use crate::agent_files::{self, AgentFiles};
+use crate::harness::{Harness, Location, ignored_by_git};
 use crate::report::{Diagnostic, Severity};
 
 /// Files bigger than this aren't agent configuration, and aren't read.
 const MAX_FILE_SIZE: u64 = 1 << 20;
 
-/// Instruction files of agents whose MCP servers gglint doesn't compare, as Windsurf and
-/// Cline keep them in the home directory. Every other agent's files are in its row of the agent
-/// table.
-const OTHER_AGENTS_FILES: &[&str] = &[".windsurfrules", ".clinerules"];
-
-/// Every file gglint secrets reads at a fixed path, relative to the root: each agent's MCP
-/// config, other and personal files, and other agents' instruction files. A file several agents
-/// read, such as `AGENTS.md`, comes more than once.
-pub fn agent_files() -> impl Iterator<Item = &'static str> {
-    HARNESSES
-        .iter()
-        .flat_map(|harness| {
-            harness
-                .mcp_files()
-                .iter()
-                .chain(harness.other_files())
-                .copied()
-                .chain(harness.personal_files().iter().map(|&(file, _)| file))
-        })
-        .chain(OTHER_AGENTS_FILES.iter().copied())
-}
-
-/// The directories of the agents' rules, commands, agents and hooks, whose files gglint
-/// secrets reads, relative to the root.
-pub fn agent_directories() -> impl Iterator<Item = &'static str> {
-    HARNESSES
-        .iter()
-        .flat_map(|harness| harness.rule_directories().iter().copied())
-}
-
-/// Every agent's personal files, relative to the root, and what each one is.
-pub fn personal_files() -> impl Iterator<Item = (&'static str, &'static str)> {
-    HARNESSES
-        .iter()
-        .flat_map(|harness| harness.personal_files().iter().copied())
-}
-
 /// The agent that keeps `relative` among its settings or personal files, when one does: an
 /// agent that saves the commands you allow saves them to one of those.
-fn settings_owner(relative: &str) -> Option<Harness> {
-    HARNESSES.iter().copied().find(|harness| {
-        harness
-            .other_files()
-            .iter()
-            .chain(harness.personal_files().iter().map(|(file, _)| file))
-            .any(|&file| file == relative && is_config(Path::new(file)))
-    })
+fn settings_owner(relative: &str) -> Option<&'static AgentFiles> {
+    agent_files::owner(relative).filter(|_| is_config(Path::new(relative)))
 }
 
 /// What to scan.
@@ -919,12 +877,21 @@ fn wanted_in_directory(path: &Path) -> bool {
 
 /// Whether `relative`, a path under the root, is one of the agent files gglint reads.
 fn is_agent_file(relative: &Path) -> bool {
-    let name = slashed(relative);
-    agent_files().any(|file| file == name)
-        || relative
-            .parent()
-            .is_some_and(|parent| agent_directories().any(|directory| directory == slashed(parent)))
-            && wanted_in_directory(relative)
+    agent_files::is_agent_file(&slashed(relative))
+}
+
+/// The agent files at fixed paths from the root: root files, and files named anywhere.
+fn root_candidates() -> impl Iterator<Item = &'static str> {
+    agent_files::root_files().chain(
+        agent_files::AGENT_FILES
+            .iter()
+            .flat_map(|agent| agent.anywhere.iter().copied()),
+    )
+}
+
+/// The agent folders at the root.
+fn root_folders() -> impl Iterator<Item = String> {
+    agent_files::folder_paths().map(|(path, _)| path)
 }
 
 /// Where an agent file named by its path belongs: the folder it's in and its path under that
@@ -942,25 +909,25 @@ fn agent_file_in(path: &Path) -> Option<(PathBuf, PathBuf)> {
             PathBuf::from(relative),
         ))
     };
-    agent_files().find_map(split).or_else(|| {
+    root_candidates().find_map(split).or_else(|| {
         let name = path.file_name()?.to_str()?;
         if !wanted_in_directory(path) {
             return None;
         }
-        agent_directories().find_map(|directory| split(&format!("{directory}/{name}")))
+        root_folders().find_map(|directory| split(&format!("{directory}/{name}")))
     })
 }
 
 /// The agent files that exist under `root`, relative to it.
 fn known_files(root: &Path) -> BTreeSet<PathBuf> {
     let mut files = BTreeSet::new();
-    for candidate in agent_files() {
+    for candidate in root_candidates() {
         if root.join(candidate).is_file() {
             files.insert(PathBuf::from(candidate));
         }
     }
-    for directory in agent_directories() {
-        let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
+    for directory in root_folders() {
+        let Ok(entries) = std::fs::read_dir(root.join(&directory)) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -1101,8 +1068,8 @@ pub fn scan_files(root: &Path, scope: &Scope) -> Result<ScanResult, String> {
     let mut check = ScanResult::default();
     for (path, relative_path, root) in files {
         let root = root.as_path();
-        let local = personal_files().find(|&(file, _)| file == slashed(&relative_path));
-        if let Some((_, description)) = local {
+        let local = agent_files::personal_file(&slashed(&relative_path));
+        if let Some(description) = local {
             check_local_file(root, &path, &relative_path, description, &mut check);
         }
         let text = match scope {
@@ -1131,12 +1098,12 @@ pub fn scan_files(root: &Path, scope: &Scope) -> Result<ScanResult, String> {
             let fix = match (&reference, harness) {
                 _ if hit.command => {
                     let saved = match settings_owner(&slashed(&relative_path)) {
-                        Some(Harness::ClaudeCode) => {
+                        Some(owner) if owner.harness == Some(Harness::ClaudeCode) => {
                             "if Claude Code saved the command as allowed, remove it with /permissions; ".to_string()
                         }
                         Some(owner) => format!(
                             "if {} saved the command as allowed, delete it from this file; ",
-                            owner.display_name()
+                            owner.name
                         ),
                         None => String::new(),
                     };

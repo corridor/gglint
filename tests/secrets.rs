@@ -655,40 +655,75 @@ fn a_command_saved_by_another_agent_names_that_agent() {
     assert!(!stdout.contains("/permissions"), "{stdout}");
 }
 
-#[test]
-fn the_pre_commit_hook_passes_every_file_gglint_secrets_reads() {
+/// The `files` pattern of the hook `id` in `.pre-commit-hooks.yaml`.
+fn hook_files_pattern(id: &str) -> String {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let hooks = std::fs::read_to_string(root.join(".pre-commit-hooks.yaml")).unwrap();
-    let pattern = hooks
-        .split("\n- id: gglint-secrets")
+    hooks
+        .split(&format!("\n- id: {id}\n"))
         .nth(1)
         .and_then(|hook| hook.lines().find_map(|line| line.trim().strip_prefix("files: ")))
         .unwrap()
-        .trim_matches('\'');
-    let pattern = regex_lite::Regex::new(pattern).unwrap();
+        .trim_matches('\'')
+        .to_string()
+}
 
-    let files = gglint::secrets::agent_files()
+#[test]
+fn the_pre_commit_pattern_is_written_from_the_table() {
+    let expected = gglint::agent_files::pre_commit_pattern();
+    assert_eq!(
+        hook_files_pattern("gglint-secrets"),
+        expected,
+        "paste this into the gglint-secrets hook in .pre-commit-hooks.yaml:\n  files: '{expected}'"
+    );
+}
+
+#[test]
+fn the_pre_commit_hook_passes_exactly_the_files_gglint_secrets_reads() {
+    let pattern = regex_lite::Regex::new(&hook_files_pattern("gglint-secrets")).unwrap();
+    let samples = gglint::agent_files::root_files()
         .map(str::to_string)
-        .chain(gglint::secrets::agent_directories().map(|directory| format!("{directory}/deploy.md")));
-    for file in files {
-        assert!(pattern.is_match(&file), "the hook doesn't pass {file}");
-    }
-    for file in PERSONAL_FILES.iter().chain(OTHER_AGENT_FILES) {
-        assert!(pattern.is_match(file), "the hook doesn't pass {file}");
+        .chain(gglint::agent_files::folder_paths().flat_map(|(folder, _)| {
+            [
+                format!("{folder}/deploy.md"),
+                format!("{folder}/team/run.sh"),
+                format!("apps/web/{folder}/x.md"),
+            ]
+        }))
+        .chain(
+            PERSONAL_FILES
+                .iter()
+                .chain(OTHER_AGENT_FILES)
+                .map(|file| file.to_string()),
+        )
+        .chain(
+            [
+                "packages/core/CLAUDE.md",
+                "apps/cli/AGENTS.md",
+                "lib/.goosehints",
+                "src/main.rs",
+                "README.md",
+                "pkg/.github/workflows/ci.yml",
+                ".github/workflows/ci.yml",
+                "packages/app/.cursorrules",
+                ".claude/worktrees/x/src/main.rs",
+                "AGENTS.md.bak",
+                "docs/CONVENTIONS.md",
+            ]
+            .map(str::to_string),
+        );
+    for file in samples {
+        assert_eq!(
+            pattern.is_match(&file),
+            gglint::agent_files::is_agent_file(&file),
+            "the hook and gglint secrets disagree on {file}"
+        );
     }
 }
 
 #[test]
 fn the_mcp_pre_commit_hook_runs_when_any_mcp_config_file_changes() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let hooks = std::fs::read_to_string(root.join(".pre-commit-hooks.yaml")).unwrap();
-    let pattern = hooks
-        .split("\n- id: gglint-mcp")
-        .nth(1)
-        .and_then(|hook| hook.lines().find_map(|line| line.trim().strip_prefix("files: ")))
-        .unwrap()
-        .trim_matches('\'');
-    let pattern = regex_lite::Regex::new(pattern).unwrap();
+    let pattern = regex_lite::Regex::new(&hook_files_pattern("gglint-mcp")).unwrap();
 
     for harness in gglint::harness::HARNESSES {
         for file in harness.mcp_files() {
