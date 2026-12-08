@@ -74,7 +74,7 @@ pub struct Item {
     pub chars: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Breakdown {
     /// Characters in each kind.
     pub sizes: Vec<(Kind, usize)>,
@@ -97,6 +97,31 @@ impl Breakdown {
         self.sizes.iter().map(|(_, n)| n).sum()
     }
 
+    /// This breakdown without `items`.
+    pub fn without(&self, items: &[&Item]) -> Breakdown {
+        let mut out = self.clone();
+        for item in items {
+            if let Some(at) = out.items.iter().position(|i| i == *item) {
+                out.items.remove(at);
+                if let Some((_, n)) = out.sizes.iter_mut().find(|(k, _)| *k == item.kind) {
+                    *n = n.saturating_sub(item.chars);
+                }
+            }
+        }
+        out
+    }
+
+    /// Counts `chars` of `from` as `to` instead.
+    pub fn move_chars(&mut self, from: Kind, to: Kind, chars: usize) {
+        if let Some((_, n)) = self.sizes.iter_mut().find(|(k, _)| *k == from) {
+            *n = n.saturating_sub(chars);
+        }
+        self.sizes.retain(|(_, n)| *n > 0);
+        if chars > 0 {
+            self.add(to, chars);
+        }
+    }
+
     /// Puts the skills listed in `text` in place of the ones measured: the desktop app adds
     /// skills of its own, which its session history records but a measured run doesn't have.
     pub fn replace_skills(&mut self, text: &str) {
@@ -105,6 +130,16 @@ impl Breakdown {
         self.items.retain(|i| i.kind != Kind::Skills);
         skills(self, list);
     }
+}
+
+/// The text in a Claude Code request that holds its skills list.
+pub fn skills_text(body: &Value) -> Option<String> {
+    body.get("messages")?
+        .as_array()?
+        .iter()
+        .flat_map(blocks)
+        .map(|block| text_of(&block))
+        .find(|text| skill_list(text).is_some())
 }
 
 /// `text`, a Claude Code skills list, without the skills in `names`: what it lists once

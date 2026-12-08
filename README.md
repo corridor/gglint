@@ -130,7 +130,7 @@ gglint mcp [--fix] [--source AGENT] [--format FORMAT] [PATH]
 gglint mcp --servers [PATH]
 gglint secrets [--fix] [--staged] [--format FORMAT] [PATH | FILE...]
 gglint hook [install|print] [--tool NAME] [--with-mcp] [PATH]
-gglint slim claude|codex [--unused | --fix [--yes] | --restore] [--days N] [PATH]
+gglint slim claude|codex[-desktop] [--unused | --fix [--yes] | --restore] [--days N] [PATH]
 ```
 
 Run `gglint` as `uvx gglint`, `npx @gglint/cli`, `pnpm dlx @gglint/cli` or `bunx @gglint/cli`;
@@ -289,6 +289,13 @@ its model list, go on to its own API, so the measurement matches a real request.
 as used when the agent called it in a session in the last 30 days (`--days N`), read from the
 agent's own session logs, which never leave your machine. It finds `claude` and `codex` on your
 `PATH`, or the copy that comes with the Claude or ChatGPT desktop app.
+
+The Claude and ChatGPT apps send more than their agent's command does: each adds tools and
+instructions of its own. `gglint slim claude-desktop` and `gglint slim codex-desktop` show
+what the app sends, from the first request of your latest session in it, which the agent
+records in its session log. An MCP server counts as yours when a run of the agent's command,
+with only your settings, starts it too, or when it's one of your claude.ai connectors; the rest
+are the app's.
 
 | Option      | Effect                                                                                     |
 | ----------- | ------------------------------------------------------------------------------------------ |
