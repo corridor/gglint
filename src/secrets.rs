@@ -15,61 +15,21 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 
-use crate::harness::{HARNESSES, Harness, Location, ignored_by_git};
+use crate::agent_files::{self, AgentFiles};
+use crate::git_index;
+use crate::harness::{Harness, Location, ignored_by_git};
 use crate::report::{Diagnostic, Severity};
 
 /// Files bigger than this aren't agent configuration, and aren't read.
 const MAX_FILE_SIZE: u64 = 1 << 20;
 
-/// Instruction files of agents whose MCP servers gglint doesn't compare, as Windsurf and
-/// Cline keep them in the home directory. Every other agent's files are in its row of the agent
-/// table.
-const OTHER_AGENTS_FILES: &[&str] = &[".windsurfrules", ".clinerules"];
-
-/// Every file gglint secrets reads at a fixed path, relative to the root: each agent's MCP
-/// config, other and personal files, and other agents' instruction files. A file several agents
-/// read, such as `AGENTS.md`, comes more than once.
-pub fn agent_files() -> impl Iterator<Item = &'static str> {
-    HARNESSES
-        .iter()
-        .flat_map(|harness| {
-            harness
-                .mcp_files()
-                .iter()
-                .chain(harness.other_files())
-                .copied()
-                .chain(harness.personal_files().iter().map(|&(file, _)| file))
-        })
-        .chain(OTHER_AGENTS_FILES.iter().copied())
-}
-
-/// The directories of the agents' rules, commands, agents and hooks, whose files gglint
-/// secrets reads, relative to the root.
-pub fn agent_directories() -> impl Iterator<Item = &'static str> {
-    HARNESSES
-        .iter()
-        .flat_map(|harness| harness.rule_directories().iter().copied())
-}
-
-/// Every agent's personal files, relative to the root, and what each one is.
-pub fn personal_files() -> impl Iterator<Item = (&'static str, &'static str)> {
-    HARNESSES
-        .iter()
-        .flat_map(|harness| harness.personal_files().iter().copied())
-}
-
 /// The agent that keeps `relative` among its settings or personal files, when one does: an
 /// agent that saves the commands you allow saves them to one of those.
-fn settings_owner(relative: &str) -> Option<Harness> {
-    HARNESSES.iter().copied().find(|harness| {
-        harness
-            .other_files()
-            .iter()
-            .chain(harness.personal_files().iter().map(|(file, _)| file))
-            .any(|&file| file == relative && is_config(Path::new(file)))
-    })
+fn settings_owner(relative: &str) -> Option<&'static AgentFiles> {
+    agent_files::owner(relative).filter(|_| is_config(Path::new(relative)))
 }
 
 /// What to scan.
@@ -407,14 +367,21 @@ fn beyond_words(value: &str) -> bool {
 /// as allowed carries a secret.
 fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
     let mut found = Vec::new();
-    let mut accept = |name: &str, span: Option<(usize, usize)>| {
-        let Some((start, end)) = span else {
+    // The value is found only for a name that holds a credential: most don't.
+    let mut accept = |name: &str, span: &dyn Fn() -> Option<(usize, usize)>| {
+        if !names_a_credential(name) {
+            return;
+        }
+        let Some((start, end)) = span() else {
             return;
         };
         let value = &line[start..end];
-        if names_a_credential(name)
-            && !is_reference(value)
+        // An unquoted value ends at a comma, so `A=x,y` is seen as `x` before `,y`.
+        let listed = line[end..].starts_with(',') && line[end + 1..].starts_with(|c: char| c.is_ascii_alphanumeric());
+        if !is_reference(value)
             && !placeholder(value)
+            && !listed
+            && !is_list(value)
             && credential_like(value)
             && beyond_words(value)
             && !looks_like_code(value)
@@ -432,14 +399,25 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
             continue;
         }
         let mut at = colon + 1 + gap;
-        if let Some(scheme) = ["Bearer ", "Basic ", "Token "].iter().find(|scheme| {
+        let scheme = ["Bearer ", "Basic ", "Token "].iter().find(|scheme| {
             line[at..]
                 .get(..scheme.len())
                 .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
-        }) {
-            at += scheme.len();
-        }
-        accept(&line[start..colon], command_value(line, at));
+        });
+        let shortest = match scheme {
+            Some(scheme) => {
+                at += scheme.len();
+                if scheme.starts_with("Basic") {
+                    0
+                } else {
+                    MIN_BEARER_TOKEN
+                }
+            }
+            None => 0,
+        };
+        accept(&line[start..colon], &|| {
+            command_value(line, at).filter(|&(start, end)| end - start >= shortest)
+        });
     }
 
     // A variable set for a command: `PGPASSWORD=… psql`, `export API_TOKEN=…`.
@@ -449,7 +427,7 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
         if start == equals || line[..start].ends_with('-') || line[equals + 1..].starts_with(['=', ' ']) {
             continue;
         }
-        accept(&line[start..equals], command_value(line, equals + 1));
+        accept(&line[start..equals], &|| command_value(line, equals + 1));
     }
 
     // An option: `--token …`, `--password=…`, or `"--api-key", "…"` in a list of arguments.
@@ -480,27 +458,29 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
             }
             at += spaces(&line[at..]);
         }
-        let value = command_value(line, at).filter(|&(start, _)| !line[start..].starts_with('-'));
-        accept(name, value);
+        accept(name, &|| {
+            command_value(line, at).filter(|&(start, _)| !line[start..].starts_with('-'))
+        });
     }
 
     // A password given with `-p`: `sshpass -p …`, `mysql -p…`.
     if let Some(at) = line.find("sshpass -p") {
         let at = at + "sshpass -p".len();
-        accept("password", command_value(line, at + spaces(&line[at..])));
+        accept("password", &|| command_value(line, at + spaces(&line[at..])));
     }
     if let Some(program) = line.find("mysql").or_else(|| line.find("mariadb")) {
         for (option, _) in line[program..].match_indices(" -p") {
             let at = program + option + " -p".len();
             if line[at..].starts_with(|c: char| !ends_value(c)) {
-                accept("password", command_value(line, at));
+                accept("password", &|| command_value(line, at));
             }
         }
     }
     found
 }
 
-/// Text that stands in for a secret in documentation and templates.
+/// Text that stands in for a secret in documentation and templates, or is cut short there:
+/// `your-api-key`, `cal_live_abc123...`.
 fn placeholder(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let distinct: BTreeSet<char> = text.chars().collect();
@@ -519,6 +499,7 @@ fn placeholder(text: &str) -> bool {
             "replace",
             "<",
             "1234567890",
+            "...",
         ]
         .iter()
         .any(|marker| lower.contains(marker))
@@ -530,6 +511,18 @@ fn placeholder(text: &str) -> bool {
 /// of the text, as passwords have them.
 fn is_reference(value: &str) -> bool {
     value.contains("${") || value.contains("{env:") || value.contains("{file:") || value.starts_with(['$', '%'])
+}
+
+/// The fewest characters in a token after `Bearer ` or `Token `: those are generated, so a
+/// shorter one, `Bearer token123`, is an example.
+const MIN_BEARER_TOKEN: usize = 16;
+
+/// Whether `value` is a list of names, `zohoOAuth2Api,salesforceOAuth2Api`, as a setting about
+/// credentials holds, rather than a credential.
+fn is_list(value: &str) -> bool {
+    let mut parts = value.split(',');
+    value.contains(',')
+        && parts.all(|part| part.len() > 2 && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
 }
 
 /// Whether `value` looks like a credential: long enough, no spaces, and not made of a
@@ -720,48 +713,78 @@ fn column(line: &str, offset: usize) -> usize {
 
 /// Every secret in `text`. `config` is whether it's JSON or TOML, where a value under a
 /// key such as `token` counts too.
+/// Where each detector's prefixes start in `line`, in the order the detectors and their
+/// prefixes are listed, then by position: one pass over the line, looking only where a byte
+/// can start a prefix, instead of one search per prefix.
+fn prefix_matches(line: &str) -> Vec<(&'static Detector, &'static &'static str, usize)> {
+    static FIRST_BYTES: OnceLock<[bool; 256]> = OnceLock::new();
+    let first_bytes = FIRST_BYTES.get_or_init(|| {
+        let mut table = [false; 256];
+        for prefix in DETECTORS.iter().flat_map(|detector| detector.prefixes) {
+            table[usize::from(prefix.as_bytes()[0])] = true;
+        }
+        table
+    });
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+    for (start, &byte) in line.as_bytes().iter().enumerate() {
+        if !first_bytes[usize::from(byte)] {
+            continue;
+        }
+        for (d, detector) in DETECTORS.iter().enumerate() {
+            for (p, prefix) in detector.prefixes.iter().enumerate() {
+                if line.as_bytes()[start..].starts_with(prefix.as_bytes()) {
+                    matches.push((d, p, start));
+                }
+            }
+        }
+    }
+    matches.sort_unstable();
+    matches
+        .into_iter()
+        .map(|(d, p, start)| (&DETECTORS[d], &DETECTORS[d].prefixes[p], start))
+        .collect()
+}
+
 fn scan_text(text: &str, config: bool) -> Vec<Hit> {
     let mut hits = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
-        let pairs = pairs(line);
+        // Most lines need no pairs: they're read only for a line with a finding, or of a config file.
+        let line_pairs = std::cell::OnceCell::new();
+        let pairs = || line_pairs.get_or_init(|| pairs(line));
         // The hits in this line start here.
         let first = hits.len();
 
         let mut spans: Vec<(usize, usize, &Detector)> = Vec::new();
-        for detector in DETECTORS {
-            for prefix in detector.prefixes {
-                for (start, _) in line.match_indices(prefix) {
-                    if line[..start].chars().next_back().is_some_and(alnum) {
-                        continue;
-                    }
-                    let tail_start = start + prefix.len();
-                    let run: usize = line[tail_start..]
-                        .chars()
-                        .take_while(|&c| (detector.charset)(c))
-                        .map(char::len_utf8)
-                        .sum();
-                    let tail = &line[tail_start..tail_start + run];
-                    if run < detector.min || detector.max.is_some_and(|max| run != max) || placeholder(tail) {
-                        continue;
-                    }
-                    // Many names start with `sk-` (`sk-image-generation-v2`); a key has a long
-                    // random part with a digit in it.
-                    let random_part = |part: &str| part.len() >= 16 && part.contains(|c: char| c.is_ascii_digit());
-                    if *prefix == "sk-" && !tail.split(['-', '_']).any(random_part) {
-                        continue;
-                    }
-                    let end = tail_start + run;
-                    if spans.iter().any(|&(s, e, _)| start < e && s < end) {
-                        continue;
-                    }
-                    spans.push((start, end, detector));
-                }
+        for (detector, prefix, start) in prefix_matches(line) {
+            if line[..start].chars().next_back().is_some_and(alnum) {
+                continue;
             }
+            let tail_start = start + prefix.len();
+            let run: usize = line[tail_start..]
+                .chars()
+                .take_while(|&c| (detector.charset)(c))
+                .map(char::len_utf8)
+                .sum();
+            let tail = &line[tail_start..tail_start + run];
+            if run < detector.min || detector.max.is_some_and(|max| run != max) || placeholder(tail) {
+                continue;
+            }
+            // Many names start with `sk-` (`sk-image-generation-v2`); a key has a long
+            // random part with a digit in it.
+            let random_part = |part: &str| part.len() >= 16 && part.contains(|c: char| c.is_ascii_digit());
+            if *prefix == "sk-" && !tail.split(['-', '_']).any(random_part) {
+                continue;
+            }
+            let end = tail_start + run;
+            if spans.iter().any(|&(s, e, _)| start < e && s < end) {
+                continue;
+            }
+            spans.push((start, end, detector));
         }
         spans.sort_by_key(|span| span.0);
         for (start, end, detector) in spans {
-            let pair = pairs.iter().find(|pair| pair.start <= start && end <= pair.end);
+            let pair = pairs().iter().find(|pair| pair.start <= start && end <= pair.end);
             let key = pair.map(|pair| pair.key.to_string());
             let replaceable = key
                 .as_deref()
@@ -807,7 +830,7 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
             if hits[first..].iter().any(|hit| start < hit.end && hit.start < end) {
                 continue;
             }
-            let key = pairs
+            let key = pairs()
                 .iter()
                 .find(|pair| pair.start <= start && end <= pair.end)
                 .map(|pair| pair.key.to_string());
@@ -831,19 +854,26 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
         }
 
         if config {
-            for pair in pairs {
+            for pair in pairs() {
                 if !names_a_credential(pair.key) {
                     continue;
                 }
-                let (offset, credential) = ["Bearer ", "Basic ", "Token "]
+                let (offset, credential, shortest) = ["Bearer ", "Basic ", "Token "]
                     .iter()
                     .find_map(|scheme| {
                         pair.value
                             .get(..scheme.len())
                             .filter(|head| head.eq_ignore_ascii_case(scheme))
-                            .map(|_| (scheme.len(), &pair.value[scheme.len()..]))
+                            .map(|_| {
+                                let shortest = if scheme.starts_with("Basic") {
+                                    0
+                                } else {
+                                    MIN_BEARER_TOKEN
+                                };
+                                (scheme.len(), &pair.value[scheme.len()..], shortest)
+                            })
                     })
-                    .unwrap_or((0, pair.value));
+                    .unwrap_or((0, pair.value, 0));
                 // The credential is what's judged, as in a command line: `Bearer $TOKEN` reads
                 // the environment as surely as `$TOKEN` does.
                 if is_reference(credential)
@@ -851,6 +881,8 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
                     || looks_like_path(credential)
                     || names_a_variable(credential)
                     || placeholder(credential)
+                    || is_list(credential)
+                    || credential.len() < shortest
                     || !credential_like(credential)
                 {
                     continue;
@@ -909,73 +941,129 @@ fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Whether a file in one of the agents' directories is a kind gglint reads.
-fn wanted_in_directory(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|extension| extension.to_str()),
-        Some("md" | "mdc" | "json" | "toml" | "hook" | "yaml" | "yml")
-    )
-}
-
 /// Whether `relative`, a path under the root, is one of the agent files gglint reads.
 fn is_agent_file(relative: &Path) -> bool {
-    let name = slashed(relative);
-    agent_files().any(|file| file == name)
-        || relative
-            .parent()
-            .is_some_and(|parent| agent_directories().any(|directory| directory == slashed(parent)))
-            && wanted_in_directory(relative)
+    agent_files::is_agent_file(&slashed(relative))
 }
 
 /// Where an agent file named by its path belongs: the folder it's in and its path under that
-/// folder, read from the end of the path, so `/repo/.cursor/mcp.json` is `.cursor/mcp.json` in
-/// `/repo`. `None` for any other file, as a hook tool such as lint-staged passes every file.
+/// folder. A path under the current directory is taken from there, as a hook runs at the top
+/// of the repository; any other is read from its end, the shortest tail that's an agent file,
+/// so `/repo/.cursor/mcp.json` is `.cursor/mcp.json` in `/repo`. `None` for any other file, as
+/// a hook tool such as lint-staged passes every file.
 fn agent_file_in(path: &Path) -> Option<(PathBuf, PathBuf)> {
-    let text = slashed(path);
-    let split = |relative: &str| {
-        let base = match text.strip_suffix(relative)? {
-            "" => ".",
-            rest => rest.strip_suffix('/')?,
-        };
-        Some((
-            PathBuf::from(if base.is_empty() { "/" } else { base }),
-            PathBuf::from(relative),
-        ))
+    let current = std::env::current_dir().ok();
+    let from_here = match &current {
+        Some(current) if path.is_absolute() => path.strip_prefix(current).ok(),
+        _ if path.is_relative() => Some(path),
+        _ => None,
     };
-    agent_files().find_map(split).or_else(|| {
-        let name = path.file_name()?.to_str()?;
-        if !wanted_in_directory(path) {
-            return None;
-        }
-        agent_directories().find_map(|directory| split(&format!("{directory}/{name}")))
+    if let Some(relative) = from_here.filter(|relative| is_agent_file(relative)) {
+        return Some((PathBuf::from("."), relative.to_path_buf()));
+    }
+    let components: Vec<_> = path.components().collect();
+    (1..=components.len()).find_map(|length| {
+        let split = components.len() - length;
+        let relative: PathBuf = components[split..].iter().collect();
+        is_agent_file(&relative).then(|| {
+            let base: PathBuf = components[..split].iter().collect();
+            (
+                if base.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    base
+                },
+                relative,
+            )
+        })
     })
 }
 
-/// The agent files that exist under `root`, relative to it.
-fn known_files(root: &Path) -> BTreeSet<PathBuf> {
-    let mut files = BTreeSet::new();
-    for candidate in agent_files() {
-        if root.join(candidate).is_file() {
-            files.insert(PathBuf::from(candidate));
-        }
-    }
-    for directory in agent_directories() {
-        let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
+/// Folders a repository keeps others' code or build output in, which no walk enters: a skill
+/// can install its own dependencies inside an agent folder.
+const NOT_AGENT_FOLDERS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "vendor",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
+
+/// The files under `directory`, relative to `root`, at any depth, without following links to
+/// folders. `skip` folders aren't entered.
+fn walk(root: &Path, directory: &Path, skip: &[&str], files: &mut BTreeSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let (Ok(kind), Some(name)) = (entry.file_type(), entry.file_name().to_str().map(str::to_string)) else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Named with `/` on every system, as the agent table names files: a path joined
-            // with `\` on Windows wouldn't match them, or print the same.
-            if path.is_file()
-                && wanted_in_directory(&path)
-                && let Some(name) = path.file_name().and_then(|name| name.to_str())
-            {
-                files.insert(PathBuf::from(format!("{directory}/{name}")));
+        // Named with `/` on every system, as the agent table and git name files: a path joined
+        // with `\` on Windows wouldn't print the same, or be the same file in the set.
+        let relative = match directory.to_str() {
+            Some("") => PathBuf::from(name),
+            Some(directory) => PathBuf::from(format!("{directory}/{name}")),
+            None => continue,
+        };
+        if kind.is_dir() {
+            if !skip.iter().any(|name| entry.file_name() == *name) {
+                walk(root, &relative, skip, files);
             }
+        } else {
+            files.insert(relative);
         }
     }
-    files
+}
+
+/// The agent files git tracks under `root`, relative to it: read from git's index, which is
+/// far faster than walking the folders, and leaves out what `.gitignore` does. The index file
+/// is read directly where it can be, as starting git takes longer than reading it. `None`
+/// outside a repository.
+fn tracked_agent_files(root: &Path) -> Option<Vec<PathBuf>> {
+    if let Some(tracked) = git_index::tracked_files(root, agent_files::is_agent_file) {
+        return Some(tracked.into_iter().map(PathBuf::from).collect());
+    }
+    let output = Command::new("git")
+        .args(["ls-files", "-z", "--cached"])
+        .current_dir(root)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then(|| {
+        output
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .filter(|name| !name.is_empty() && agent_files::is_agent_file(name))
+            .map(PathBuf::from)
+            .collect()
+    })
+}
+
+/// The agent files that exist under `root`, relative to it: the ones git tracks, at any depth,
+/// and every agent file at the root, tracked or not, as a personal file is meant not to be.
+/// Outside git, every agent file found walking the folders.
+fn known_files(root: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    match tracked_agent_files(root) {
+        Some(tracked) => found.extend(tracked),
+        None => walk(root, Path::new(""), NOT_AGENT_FOLDERS, &mut found),
+    }
+    found.extend(
+        agent_files::root_files()
+            .chain(agent_files::anywhere_names())
+            .map(PathBuf::from),
+    );
+    for (folder, _) in agent_files::folder_paths() {
+        walk(root, Path::new(&folder), NOT_AGENT_FOLDERS, &mut found);
+    }
+    found.retain(|relative| is_agent_file(relative) && root.join(relative).is_file());
+    found
 }
 
 /// The files with changes staged in git, relative to `root`, which can be below the top of
@@ -1004,20 +1092,60 @@ fn staged_files(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
         .collect())
 }
 
-/// The text of `relative` as it's staged in git: what the next commit gets, which can differ
-/// from the file on disk.
-fn read_staged(root: &Path, relative: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .arg("show")
-        .arg(format!(":./{}", slashed(relative)))
+/// `git cat-file --batch` in `root`, for `read_staged`: started before the staged files are
+/// listed, so starting the two git processes overlaps.
+fn start_cat_file(root: &Path) -> std::io::Result<Child> {
+    Command::new("git")
+        .args(["cat-file", "--batch"])
         .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.len() as u64 > MAX_FILE_SIZE {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
+        .spawn()
+}
+
+/// The text of each of `relatives` as it's staged in git, read by `cat_file`: what the next commit
+/// gets, which can differ from the file on disk. One `git cat-file` for them all, as starting
+/// git once per file is most of a hook's time. `None` for a file that's too big to be agent
+/// configuration, isn't text, or isn't staged.
+fn read_staged(cat_file: std::io::Result<Child>, relatives: &[PathBuf]) -> Vec<Option<String>> {
+    use std::io::{BufRead, Read, Write};
+
+    let Ok(mut child) = cat_file else {
+        return relatives.iter().map(|_| None).collect();
+    };
+    // git reads a name a line, so one with a newline in it can't be asked for.
+    let names: Vec<String> = relatives
+        .iter()
+        .map(|relative| format!(":./{}", slashed(relative).replace('\n', "")))
+        .collect();
+    let mut stdin = child.stdin.take().expect("piped");
+    let writer = std::thread::spawn(move || {
+        for name in names {
+            if writeln!(stdin, "{name}").is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped"));
+    let texts = relatives
+        .iter()
+        .map(|_| {
+            let mut header = String::new();
+            stdout.read_line(&mut header).ok()?;
+            // `<object> <type> <size>`, or `<name> missing`.
+            let size: u64 = header.trim_end().rsplit(' ').next()?.parse().ok()?;
+            let mut content = vec![0; usize::try_from(size).ok()? + 1];
+            stdout.read_exact(&mut content).ok()?;
+            content.pop();
+            (size <= MAX_FILE_SIZE)
+                .then(|| String::from_utf8(content).ok())
+                .flatten()
+        })
+        .collect();
+    let _ = writer.join();
+    let _ = child.wait();
+    texts
 }
 
 /// The text of the file at `path`, unless it's too big to be agent configuration.
@@ -1079,8 +1207,48 @@ fn check_local_file(root: &Path, path: &Path, relative: &Path, description: &str
     });
 }
 
+/// The secrets in each of `files`, scanned on every core: a large repository's agent files
+/// are megabytes of text. With `staged`, `texts` holds each file's text as staged in git;
+/// otherwise each file is read from disk. `None` for a file that can't be read or isn't text.
+fn scan_in_parallel(
+    files: &[(PathBuf, PathBuf, PathBuf)],
+    texts: &mut [Option<String>],
+    staged: bool,
+) -> Vec<Option<Vec<Hit>>> {
+    let scan = |(path, _, _): &(PathBuf, PathBuf, PathBuf), text: &mut Option<String>| {
+        let text = if staged { text.take() } else { read_on_disk(path) }?;
+        // A NUL byte near the start is a binary file, such as an image in a skill's folder.
+        if text.as_bytes()[..text.len().min(8192)].contains(&0) {
+            return None;
+        }
+        Some(scan_text(&text, is_config(path)))
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let chunk = files.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .chunks(chunk)
+            .zip(texts.chunks_mut(chunk))
+            .map(|(files, texts)| {
+                scope.spawn(move || {
+                    files
+                        .iter()
+                        .zip(texts)
+                        .map(|(file, text)| scan(file, text))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a scan doesn't panic"))
+            .collect()
+    })
+}
+
 /// Scans the files in `scope` under `root`.
 pub fn scan_files(root: &Path, scope: &Scope) -> Result<ScanResult, String> {
+    let cat_file = matches!(scope, Scope::Staged).then(|| start_cat_file(root));
     // Each file, as opened from here, under the folder it belongs to, and that folder.
     let files: Vec<(PathBuf, PathBuf, PathBuf)> = match scope {
         Scope::Known => known_files(root)
@@ -1098,23 +1266,28 @@ pub fn scan_files(root: &Path, scope: &Scope) -> Result<ScanResult, String> {
             .collect(),
     };
 
+    let staged = cat_file.is_some();
+    let mut texts: Vec<Option<String>> = match cat_file {
+        Some(cat_file) => {
+            let relatives: Vec<PathBuf> = files.iter().map(|(_, relative, _)| relative.clone()).collect();
+            read_staged(cat_file, &relatives)
+        }
+        None => files.iter().map(|_| None).collect(),
+    };
+    let scans = scan_in_parallel(&files, &mut texts, staged);
+
     let mut check = ScanResult::default();
-    for (path, relative_path, root) in files {
+    for ((path, relative_path, root), hits) in files.into_iter().zip(scans) {
         let root = root.as_path();
-        let local = personal_files().find(|&(file, _)| file == slashed(&relative_path));
-        if let Some((_, description)) = local {
+        let local = agent_files::personal_file(&slashed(&relative_path));
+        if let Some(description) = local {
             check_local_file(root, &path, &relative_path, description, &mut check);
         }
-        let text = match scope {
-            Scope::Staged => read_staged(root, &relative_path),
-            Scope::Known | Scope::Files(_) => read_on_disk(&path),
-        };
-        let Some(text) = text else {
+        let Some(hits) = hits else {
             continue;
         };
         check.files += 1;
         let harness = Harness::of_mcp_file(&slashed(&relative_path));
-        let hits = scan_text(&text, is_config(&path));
         // Asked once per file with a finding: it runs git.
         let ignored = !hits.is_empty() && ignored_by_git(root, &relative_path);
         for hit in hits {
@@ -1131,12 +1304,12 @@ pub fn scan_files(root: &Path, scope: &Scope) -> Result<ScanResult, String> {
             let fix = match (&reference, harness) {
                 _ if hit.command => {
                     let saved = match settings_owner(&slashed(&relative_path)) {
-                        Some(Harness::ClaudeCode) => {
+                        Some(owner) if owner.harness == Some(Harness::ClaudeCode) => {
                             "if Claude Code saved the command as allowed, remove it with /permissions; ".to_string()
                         }
                         Some(owner) => format!(
                             "if {} saved the command as allowed, delete it from this file; ",
-                            owner.display_name()
+                            owner.name
                         ),
                         None => String::new(),
                     };
@@ -1337,6 +1510,43 @@ mod tests {
             "Never commit keys (`sk-...`, PEM `-----BEGIN ... PRIVATE KEY-----`, etc.)",
         ] {
             assert!(scan_text(text, true).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn leaves_examples_in_agent_skills_alone() {
+        // From skills in real repositories: placeholders and a setting named for credentials.
+        for text in [
+            "Authorization: Bearer cal_live_abc123xyz...",
+            "   export CAL_API_KEY=\"cal_live_abc123...\"",
+            "  -H \"Authorization: Bearer token123\" \\",
+            " * @example `N8N_SKIP_CREDENTIAL_OVERWRITE=zohoOAuth2Api,salesforceOAuth2Api`",
+        ] {
+            assert!(scan_text(text, false).is_empty(), "{text}");
+        }
+        // A password written out is still one, whatever it looks like. Each is put together
+        // here, so that a secret scanner reading this file doesn't report it as a real one.
+        for text in [
+            format!("N8N_EVAL_PASSWORD={}", ["Playwright", "Test123"].concat()),
+            format!("PGPASSWORD={} psql", ["Zx9abc", "123Qw7Lm"].concat()),
+            format!("DB_PASSWORD={}", ["Secret", "123"].concat()),
+            format!("mysql -p{}", ["Password", "2024"].concat()),
+            format!("export SKIP_AUTH_TOKEN={}", ["Zx9Qw7", "LmKp2Vb"].concat()),
+            format!(
+                "  -H \"Authorization: Bearer {}\" \\",
+                ["Zx9Qw7LmKp", "2VbRt5Yc3Nd"].concat()
+            ),
+        ] {
+            assert_eq!(scan_text(&text, false).len(), 1, "{text}");
+        }
+        for text in [
+            format!("\"API_TOKEN\": \"{}\"", ["Abc123", "Xyz789Qwe"].concat()),
+            format!(
+                "\"DATABASE_URL\": \"postgres://admin:{}@db.prod.internal\"",
+                ["Kq7abc", "123vXp"].concat()
+            ),
+        ] {
+            assert_eq!(scan_text(&text, true).len(), 1, "{text}");
         }
     }
 

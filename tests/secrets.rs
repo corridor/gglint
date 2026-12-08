@@ -393,6 +393,25 @@ fn a_secret_in_an_ignored_file_is_a_warning_that_doesnt_fail() {
 }
 
 #[test]
+fn skips_dependencies_installed_inside_an_agent_folder() {
+    let dir = TempDir::new();
+    git(&dir, &["init", "-q"]);
+    dir.write(".gitignore", "node_modules/\n.venv/\n");
+    dir.write(".claude/skills/pdf/SKILL.md", "Read PDFs.\n");
+    for folder in ["node_modules/lib", ".venv/lib"] {
+        dir.write(
+            &format!(".claude/skills/pdf/{folder}/index.md"),
+            format!("key: {}\n", token()),
+        );
+    }
+
+    let (code, stdout) = lines(&dir, &[]);
+
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(stdout.is_empty(), "{stdout}");
+}
+
+#[test]
 fn a_secret_in_a_gitignored_file_says_so_and_codex_gets_its_own_advice() {
     let dir = TempDir::new();
     let status = Command::new("git")
@@ -655,44 +674,238 @@ fn a_command_saved_by_another_agent_names_that_agent() {
     assert!(!stdout.contains("/permissions"), "{stdout}");
 }
 
-#[test]
-fn the_pre_commit_hook_passes_every_file_gglint_secrets_reads() {
+/// The `files` pattern of the hook `id` in `.pre-commit-hooks.yaml`.
+fn hook_files_pattern(id: &str) -> String {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let hooks = std::fs::read_to_string(root.join(".pre-commit-hooks.yaml")).unwrap();
-    let pattern = hooks
-        .split("\n- id: gglint-secrets")
+    // Checked out with `\r\n` line ends on Windows.
+    let hooks = std::fs::read_to_string(root.join(".pre-commit-hooks.yaml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    hooks
+        .split(&format!("\n- id: {id}\n"))
         .nth(1)
         .and_then(|hook| hook.lines().find_map(|line| line.trim().strip_prefix("files: ")))
         .unwrap()
-        .trim_matches('\'');
-    let pattern = regex_lite::Regex::new(pattern).unwrap();
+        .trim_matches('\'')
+        .to_string()
+}
 
-    let files = gglint::secrets::agent_files()
+#[test]
+fn the_pre_commit_pattern_is_written_from_the_table() {
+    let expected = gglint::agent_files::pre_commit_pattern();
+    assert_eq!(
+        hook_files_pattern("gglint-secrets"),
+        expected,
+        "paste this into the gglint-secrets hook in .pre-commit-hooks.yaml:\n  files: '{expected}'"
+    );
+}
+
+#[test]
+fn the_pre_commit_hook_passes_exactly_the_files_gglint_secrets_reads() {
+    let pattern = regex_lite::Regex::new(&hook_files_pattern("gglint-secrets")).unwrap();
+    let samples = gglint::agent_files::root_files()
         .map(str::to_string)
-        .chain(gglint::secrets::agent_directories().map(|directory| format!("{directory}/deploy.md")));
-    for file in files {
-        assert!(pattern.is_match(&file), "the hook doesn't pass {file}");
-    }
-    for file in PERSONAL_FILES.iter().chain(OTHER_AGENT_FILES) {
-        assert!(pattern.is_match(file), "the hook doesn't pass {file}");
+        .chain(gglint::agent_files::folder_paths().flat_map(|(folder, _)| {
+            [
+                format!("{folder}/deploy.md"),
+                format!("{folder}/team/run.sh"),
+                format!("apps/web/{folder}/x.md"),
+            ]
+        }))
+        .chain(
+            PERSONAL_FILES
+                .iter()
+                .chain(OTHER_AGENT_FILES)
+                .map(|file| file.to_string()),
+        )
+        .chain(
+            [
+                "packages/core/CLAUDE.md",
+                "apps/cli/AGENTS.md",
+                "lib/.goosehints",
+                "src/main.rs",
+                "README.md",
+                "pkg/.github/workflows/ci.yml",
+                ".github/workflows/ci.yml",
+                "packages/app/.cursorrules",
+                ".claude/worktrees/x/src/main.rs",
+                "AGENTS.md.bak",
+                "docs/CONVENTIONS.md",
+            ]
+            .map(str::to_string),
+        );
+    for file in samples {
+        assert_eq!(
+            pattern.is_match(&file),
+            gglint::agent_files::is_agent_file(&file),
+            "the hook and gglint secrets disagree on {file}"
+        );
     }
 }
 
 #[test]
 fn the_mcp_pre_commit_hook_runs_when_any_mcp_config_file_changes() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let hooks = std::fs::read_to_string(root.join(".pre-commit-hooks.yaml")).unwrap();
-    let pattern = hooks
-        .split("\n- id: gglint-mcp")
-        .nth(1)
-        .and_then(|hook| hook.lines().find_map(|line| line.trim().strip_prefix("files: ")))
-        .unwrap()
-        .trim_matches('\'');
-    let pattern = regex_lite::Regex::new(pattern).unwrap();
+    let pattern = regex_lite::Regex::new(&hook_files_pattern("gglint-mcp")).unwrap();
 
     for harness in gglint::harness::HARNESSES {
         for file in harness.mcp_files() {
             assert!(pattern.is_match(file), "the hook doesn't run for {file}");
         }
     }
+}
+
+/// The files the review bots found `gglint secrets` passing without reading.
+const NESTED_AGENT_FILES: &[&str] = &[
+    "packages/core/CLAUDE.md",
+    ".claude/rules/x.md",
+    "apps/cli/AGENTS.md",
+    "src/main/daemon/AGENTS.md",
+    ".claude/skills/deploy/run.sh",
+    ".cursor/rules/backend/api.mdc",
+    "packages/AGENTS.md",
+];
+
+/// A git repository with a token in each of `files`, committed.
+fn repository_with_tokens(files: &[&str]) -> TempDir {
+    let dir = TempDir::new();
+    git(&dir, &["init", "-q"]);
+    for file in files {
+        dir.write(file, format!("key: {}\n", token()));
+    }
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "x"]);
+    dir
+}
+
+/// The `path:line` of each finding in `lines` output, from `dir`.
+fn places(dir: &TempDir, stdout: &str) -> std::collections::BTreeSet<String> {
+    let prefix = format!("{}{}", dir.path().display(), std::path::MAIN_SEPARATOR);
+    stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|place| place.trim_start_matches(&prefix).trim_start_matches("./"))
+        .map(|place| place.rsplit_once(':').map_or(place, |(path, _)| path).to_string())
+        .collect()
+}
+
+#[test]
+fn finds_secrets_in_nested_agent_files() {
+    let dir = repository_with_tokens(NESTED_AGENT_FILES);
+
+    let (code, stdout) = lines(&dir, &[]);
+
+    assert_eq!(code, Some(1));
+    for file in NESTED_AGENT_FILES {
+        assert!(stdout.contains(&format!("{file}:1:")), "{file} not reported: {stdout}");
+    }
+}
+
+#[test]
+fn the_three_scopes_agree() {
+    let dir = repository_with_tokens(NESTED_AGENT_FILES);
+    for file in NESTED_AGENT_FILES {
+        dir.write(file, format!("key: {}\nmore\n", token()));
+    }
+    git(&dir, &["add", "."]);
+
+    let (_, full) = lines(&dir, &[]);
+    let (_, staged) = lines(&dir, &["--staged"]);
+    let listed = Command::new(env!("CARGO_BIN_EXE_gglint"))
+        .args(["secrets", "--format", "lines"])
+        .args(NESTED_AGENT_FILES)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+
+    assert_eq!(places(&dir, &full).len(), NESTED_AGENT_FILES.len(), "{full}");
+    assert_eq!(
+        places(&dir, &full),
+        places(&dir, &staged),
+        "full: {full}\nstaged: {staged}"
+    );
+    assert_eq!(
+        places(&dir, &full),
+        places(&dir, &listed),
+        "full: {full}\nlisted: {listed}"
+    );
+}
+
+#[test]
+fn skips_binary_files_in_agent_folders() {
+    let logo = format!("PNG\0\0\0key: {}\n", token());
+    let dir = TempDir::new();
+    git(&dir, &["init", "-q"]);
+    dir.write(".claude/skills/x/logo.png", logo);
+    git(&dir, &["add", "."]);
+
+    let (code, stdout) = lines(&dir, &[]);
+
+    assert_eq!(code, Some(0), "{stdout}");
+}
+
+#[test]
+fn scans_a_subfolder_of_a_repository() {
+    let dir = repository_with_tokens(&["packages/web/AGENTS.md", "packages/api/AGENTS.md"]);
+
+    let output = gglint(&[
+        "secrets".as_ref(),
+        "--format".as_ref(),
+        "lines".as_ref(),
+        dir.path().join("packages/web").as_os_str(),
+    ]);
+
+    // The folder is printed as given, joined to the file with `\` on Windows.
+    let stdout = String::from_utf8(output.stdout).unwrap().replace('\\', "/");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("packages/web/AGENTS.md:1:"), "{stdout}");
+}
+
+#[test]
+fn reads_paths_with_spaces_and_unicode() {
+    let files = ["docs/my rules/AGENTS.md", "paquetes/añadir/CLAUDE.md"];
+    let dir = repository_with_tokens(&files);
+
+    let (_, stdout) = lines(&dir, &[]);
+
+    for file in files {
+        assert!(stdout.contains(&format!("{file}:1:")), "{file}: {stdout}");
+    }
+}
+
+#[test]
+fn skips_tracked_files_deleted_from_disk() {
+    let dir = repository_with_tokens(&["apps/x/AGENTS.md"]);
+    std::fs::remove_file(dir.path().join("apps/x/AGENTS.md")).unwrap();
+
+    let output = gglint(&["secrets".as_ref(), dir.path().as_os_str()]);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("error"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn walks_without_git_and_does_not_follow_folder_links() {
+    let dir = TempDir::new();
+    dir.write("apps/a/AGENTS.md", format!("key: {}\n", token()));
+    dir.write("apps/a/.cursor/rules/style.md", "be kind\n");
+    std::os::unix::fs::symlink("..", dir.path().join("apps/a/.cursor/rules/loop")).unwrap();
+
+    let (code, stdout) = lines(&dir, &[]);
+
+    assert_eq!(code, Some(1));
+    assert!(stdout.contains("apps/a/AGENTS.md:1:"), "{stdout}");
+}
+
+#[test]
+fn finds_an_untracked_root_agent_file() {
+    let dir = TempDir::new();
+    git(&dir, &["init", "-q"]);
+    dir.write(".claude/settings.local.json", LOCAL_SETTINGS);
+
+    let (_, stdout) = lines(&dir, &[]);
+
+    assert!(stdout.contains(".claude/settings.local.json"), "{stdout}");
 }

@@ -4,6 +4,32 @@ All notable changes to gglint are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and gglint follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `gglint secrets` reads every file a coding agent reads from a repository, at any depth: a
+  nested `AGENTS.md` or `CLAUDE.md`, everything under folders such as `.claude/skills/`,
+  `.cursor/rules/` and `.windsurf/rules/`, and the files of agents that have no MCP config. It
+  used to read only the agent files at the top of a repository, and passed the rest unread. A
+  repository that passes today may see findings after upgrading.
+- It reads the list of tracked files from git's index and scans files on all cores, so a
+  repository of 20,000 files takes well under 100 ms.
+
+### Added
+
+- `gglint secrets` reads the files of Windsurf, Cline, Roo Code, Augment, Goose, Warp, Amazon Q,
+  JetBrains AI Assistant, OpenHands and Aider. The pre-commit hook's `files:` pattern is
+  written from the same table, so the hook passes exactly the files `gglint secrets` reads.
+
+### Fixed
+
+- Examples in agent skills aren't reported as secrets: text cut short with `...`, a token of
+  under 16 characters after `Bearer ` or `Token `, and a list of credential names. A password
+  written out is still reported, whatever it looks like.
+- The walk of agent folders skips the dependencies a skill installs inside them, such as
+  `node_modules` and `.venv`.
+
 ## [0.7.0] - 2026-12-08
 
 `gglint slim claude-desktop` and `gglint slim codex-desktop` show what the Claude and ChatGPT

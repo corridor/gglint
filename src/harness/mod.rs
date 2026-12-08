@@ -134,23 +134,6 @@ impl Harness {
     pub fn directory(self) -> Option<&'static str> {
         agents::agent(self).directory
     }
-
-    /// Its files other than MCP config files that can hold a secret, relative to the root:
-    /// instructions such as `CLAUDE.md`, and settings and hooks that hold commands.
-    pub fn other_files(self) -> &'static [&'static str] {
-        agents::agent(self).other_files
-    }
-
-    /// The directories of its rules, commands, agents and hooks, relative to the root.
-    pub fn rule_directories(self) -> &'static [&'static str] {
-        agents::agent(self).rule_directories
-    }
-
-    /// Its files meant for one person's machine and never for git, relative to the root, and
-    /// what each one is.
-    pub fn personal_files(self) -> &'static [(&'static str, &'static str)] {
-        agents::agent(self).personal_files
-    }
 }
 
 /// A 1-based line and column in a config file.
