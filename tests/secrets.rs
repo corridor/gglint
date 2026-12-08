@@ -677,7 +677,10 @@ fn a_command_saved_by_another_agent_names_that_agent() {
 /// The `files` pattern of the hook `id` in `.pre-commit-hooks.yaml`.
 fn hook_files_pattern(id: &str) -> String {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let hooks = std::fs::read_to_string(root.join(".pre-commit-hooks.yaml")).unwrap();
+    // Checked out with `\r\n` line ends on Windows.
+    let hooks = std::fs::read_to_string(root.join(".pre-commit-hooks.yaml"))
+        .unwrap()
+        .replace("\r\n", "\n");
     hooks
         .split(&format!("\n- id: {id}\n"))
         .nth(1)
@@ -776,7 +779,7 @@ fn repository_with_tokens(files: &[&str]) -> TempDir {
 
 /// The `path:line` of each finding in `lines` output, from `dir`.
 fn places(dir: &TempDir, stdout: &str) -> std::collections::BTreeSet<String> {
-    let prefix = format!("{}/", dir.path().display());
+    let prefix = format!("{}{}", dir.path().display(), std::path::MAIN_SEPARATOR);
     stdout
         .lines()
         .filter_map(|line| line.split_whitespace().next())
@@ -852,7 +855,8 @@ fn scans_a_subfolder_of_a_repository() {
         dir.path().join("packages/web").as_os_str(),
     ]);
 
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    // The folder is printed as given, joined to the file with `\` on Windows.
+    let stdout = String::from_utf8(output.stdout).unwrap().replace('\\', "/");
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
     assert!(stdout.contains("packages/web/AGENTS.md:1:"), "{stdout}");
 }

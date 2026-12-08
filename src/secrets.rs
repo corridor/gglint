@@ -1000,10 +1000,16 @@ fn walk(root: &Path, directory: &Path, skip: &[&str], files: &mut BTreeSet<PathB
         return;
     };
     for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
+        let (Ok(kind), Some(name)) = (entry.file_type(), entry.file_name().to_str().map(str::to_string)) else {
             continue;
         };
-        let relative = directory.join(entry.file_name());
+        // Named with `/` on every system, as the agent table and git name files: a path joined
+        // with `\` on Windows wouldn't print the same, or be the same file in the set.
+        let relative = match directory.to_str() {
+            Some("") => PathBuf::from(name),
+            Some(directory) => PathBuf::from(format!("{directory}/{name}")),
+            None => continue,
+        };
         if kind.is_dir() {
             if !skip.iter().any(|name| entry.file_name() == *name) {
                 walk(root, &relative, skip, files);
@@ -1518,22 +1524,29 @@ mod tests {
         ] {
             assert!(scan_text(text, false).is_empty(), "{text}");
         }
-        // A password written out is still one, whatever it looks like.
+        // A password written out is still one, whatever it looks like. Each is put together
+        // here, so that a secret scanner reading this file doesn't report it as a real one.
         for text in [
-            "N8N_EVAL_PASSWORD=PlaywrightTest123",
-            "PGPASSWORD=Zx9abc123Qw7Lm psql",
-            "DB_PASSWORD=Secret123",
-            "mysql -pPassword2024",
-            "export SKIP_AUTH_TOKEN=Zx9Qw7LmKp2Vb",
-            "  -H \"Authorization: Bearer Zx9Qw7LmKp2VbRt5Yc3Nd\" \\",
+            format!("N8N_EVAL_PASSWORD={}", ["Playwright", "Test123"].concat()),
+            format!("PGPASSWORD={} psql", ["Zx9abc", "123Qw7Lm"].concat()),
+            format!("DB_PASSWORD={}", ["Secret", "123"].concat()),
+            format!("mysql -p{}", ["Password", "2024"].concat()),
+            format!("export SKIP_AUTH_TOKEN={}", ["Zx9Qw7", "LmKp2Vb"].concat()),
+            format!(
+                "  -H \"Authorization: Bearer {}\" \\",
+                ["Zx9Qw7LmKp", "2VbRt5Yc3Nd"].concat()
+            ),
         ] {
-            assert_eq!(scan_text(text, false).len(), 1, "{text}");
+            assert_eq!(scan_text(&text, false).len(), 1, "{text}");
         }
         for text in [
-            "\"API_TOKEN\": \"Abc123Xyz789Qwe\"",
-            "\"DATABASE_URL\": \"postgres://admin:Kq7abc123vXp@db.prod.internal\"",
+            format!("\"API_TOKEN\": \"{}\"", ["Abc123", "Xyz789Qwe"].concat()),
+            format!(
+                "\"DATABASE_URL\": \"postgres://admin:{}@db.prod.internal\"",
+                ["Kq7abc", "123vXp"].concat()
+            ),
         ] {
-            assert_eq!(scan_text(text, true).len(), 1, "{text}");
+            assert_eq!(scan_text(&text, true).len(), 1, "{text}");
         }
     }
 

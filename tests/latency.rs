@@ -102,13 +102,13 @@ fn large_repo() -> TempDir {
 
 /// The slowest of 10 runs of `gglint secrets` with `args`, in `dir`, after one that warms the
 /// file cache, as a repository someone is working in has.
-fn slowest_secrets_run(dir: &TempDir, args: &[&str]) -> Duration {
-    secrets_once(dir, args);
-    slowest((0..10).map(|_| secrets_once(dir, args)))
+fn slowest_run(dir: &TempDir, args: &[&str]) -> Duration {
+    run_once(dir, args);
+    slowest((0..10).map(|_| run_once(dir, args)))
 }
 
 /// How long one run of `gglint secrets` with `args` takes, in `dir`.
-fn secrets_once(dir: &TempDir, args: &[&str]) -> Duration {
+fn run_once(dir: &TempDir, args: &[&str]) -> Duration {
     let start = Instant::now();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_gglint"))
         .arg("secrets")
@@ -125,7 +125,7 @@ fn secrets_once(dir: &TempDir, args: &[&str]) -> Duration {
 #[ignore = "timing; run with --release"]
 fn secrets_scans_a_large_repository_within_budget() {
     let dir = large_repo();
-    let slowest = slowest_secrets_run(&dir, &[]);
+    let slowest = slowest_run(&dir, &[]);
     eprintln!("slowest full scan of 20,000 tracked files: {slowest:?}");
     assert!(slowest < Duration::from_millis(100), "slowest: {slowest:?}");
 }
@@ -138,7 +138,7 @@ fn secrets_staged_within_budget() {
         dir.write(&format!("packages/p{n}/AGENTS.md"), "Run the tests twice.\n");
     }
     git(&dir, &["add", "."]);
-    let slowest = slowest_secrets_run(&dir, &["--staged"]);
+    let slowest = slowest_run(&dir, &["--staged"]);
     eprintln!("slowest --staged scan of 50 staged agent files: {slowest:?}");
     assert!(slowest < Duration::from_millis(100), "slowest: {slowest:?}");
 }
