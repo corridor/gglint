@@ -40,7 +40,11 @@ fn lists_the_files_gglint_secrets_reads(file: &str, heading: &str) {
             let paths: Vec<String> = if folder.subfolders.is_empty() {
                 vec![format!("`{}/`", folder.path)]
             } else {
-                folder.subfolders.iter().map(|sub| format!("`{}/{sub}/`", folder.path)).collect()
+                folder
+                    .subfolders
+                    .iter()
+                    .map(|sub| format!("`{}/{sub}/`", folder.path))
+                    .collect()
             };
             paths
         });

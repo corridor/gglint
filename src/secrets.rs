@@ -15,9 +15,11 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 
 use crate::agent_files::{self, AgentFiles};
+use crate::git_index;
 use crate::harness::{Harness, Location, ignored_by_git};
 use crate::report::{Diagnostic, Severity};
 
@@ -365,13 +367,16 @@ fn beyond_words(value: &str) -> bool {
 /// as allowed carries a secret.
 fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
     let mut found = Vec::new();
-    let mut accept = |name: &str, span: Option<(usize, usize)>| {
-        let Some((start, end)) = span else {
+    // The value is found only for a name that holds a credential: most don't.
+    let mut accept = |name: &str, span: &dyn Fn() -> Option<(usize, usize)>| {
+        if !names_a_credential(name) {
+            return;
+        }
+        let Some((start, end)) = span() else {
             return;
         };
         let value = &line[start..end];
-        if names_a_credential(name)
-            && !is_reference(value)
+        if !is_reference(value)
             && !placeholder(value)
             && credential_like(value)
             && beyond_words(value)
@@ -397,7 +402,7 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
         }) {
             at += scheme.len();
         }
-        accept(&line[start..colon], command_value(line, at));
+        accept(&line[start..colon], &|| command_value(line, at));
     }
 
     // A variable set for a command: `PGPASSWORD=… psql`, `export API_TOKEN=…`.
@@ -407,7 +412,7 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
         if start == equals || line[..start].ends_with('-') || line[equals + 1..].starts_with(['=', ' ']) {
             continue;
         }
-        accept(&line[start..equals], command_value(line, equals + 1));
+        accept(&line[start..equals], &|| command_value(line, equals + 1));
     }
 
     // An option: `--token …`, `--password=…`, or `"--api-key", "…"` in a list of arguments.
@@ -438,20 +443,21 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
             }
             at += spaces(&line[at..]);
         }
-        let value = command_value(line, at).filter(|&(start, _)| !line[start..].starts_with('-'));
-        accept(name, value);
+        accept(name, &|| {
+            command_value(line, at).filter(|&(start, _)| !line[start..].starts_with('-'))
+        });
     }
 
     // A password given with `-p`: `sshpass -p …`, `mysql -p…`.
     if let Some(at) = line.find("sshpass -p") {
         let at = at + "sshpass -p".len();
-        accept("password", command_value(line, at + spaces(&line[at..])));
+        accept("password", &|| command_value(line, at + spaces(&line[at..])));
     }
     if let Some(program) = line.find("mysql").or_else(|| line.find("mariadb")) {
         for (option, _) in line[program..].match_indices(" -p") {
             let at = program + option + " -p".len();
             if line[at..].starts_with(|c: char| !ends_value(c)) {
-                accept("password", command_value(line, at));
+                accept("password", &|| command_value(line, at));
             }
         }
     }
@@ -678,48 +684,78 @@ fn column(line: &str, offset: usize) -> usize {
 
 /// Every secret in `text`. `config` is whether it's JSON or TOML, where a value under a
 /// key such as `token` counts too.
+/// Where each detector's prefixes start in `line`, in the order the detectors and their
+/// prefixes are listed, then by position: one pass over the line, looking only where a byte
+/// can start a prefix, instead of one search per prefix.
+fn prefix_matches(line: &str) -> Vec<(&'static Detector, &'static &'static str, usize)> {
+    static FIRST_BYTES: OnceLock<[bool; 256]> = OnceLock::new();
+    let first_bytes = FIRST_BYTES.get_or_init(|| {
+        let mut table = [false; 256];
+        for prefix in DETECTORS.iter().flat_map(|detector| detector.prefixes) {
+            table[usize::from(prefix.as_bytes()[0])] = true;
+        }
+        table
+    });
+    let mut matches: Vec<(usize, usize, usize)> = Vec::new();
+    for (start, &byte) in line.as_bytes().iter().enumerate() {
+        if !first_bytes[usize::from(byte)] {
+            continue;
+        }
+        for (d, detector) in DETECTORS.iter().enumerate() {
+            for (p, prefix) in detector.prefixes.iter().enumerate() {
+                if line.as_bytes()[start..].starts_with(prefix.as_bytes()) {
+                    matches.push((d, p, start));
+                }
+            }
+        }
+    }
+    matches.sort_unstable();
+    matches
+        .into_iter()
+        .map(|(d, p, start)| (&DETECTORS[d], &DETECTORS[d].prefixes[p], start))
+        .collect()
+}
+
 fn scan_text(text: &str, config: bool) -> Vec<Hit> {
     let mut hits = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
-        let pairs = pairs(line);
+        // Most lines need no pairs: they're read only for a line with a finding, or of a config file.
+        let line_pairs = std::cell::OnceCell::new();
+        let pairs = || line_pairs.get_or_init(|| pairs(line));
         // The hits in this line start here.
         let first = hits.len();
 
         let mut spans: Vec<(usize, usize, &Detector)> = Vec::new();
-        for detector in DETECTORS {
-            for prefix in detector.prefixes {
-                for (start, _) in line.match_indices(prefix) {
-                    if line[..start].chars().next_back().is_some_and(alnum) {
-                        continue;
-                    }
-                    let tail_start = start + prefix.len();
-                    let run: usize = line[tail_start..]
-                        .chars()
-                        .take_while(|&c| (detector.charset)(c))
-                        .map(char::len_utf8)
-                        .sum();
-                    let tail = &line[tail_start..tail_start + run];
-                    if run < detector.min || detector.max.is_some_and(|max| run != max) || placeholder(tail) {
-                        continue;
-                    }
-                    // Many names start with `sk-` (`sk-image-generation-v2`); a key has a long
-                    // random part with a digit in it.
-                    let random_part = |part: &str| part.len() >= 16 && part.contains(|c: char| c.is_ascii_digit());
-                    if *prefix == "sk-" && !tail.split(['-', '_']).any(random_part) {
-                        continue;
-                    }
-                    let end = tail_start + run;
-                    if spans.iter().any(|&(s, e, _)| start < e && s < end) {
-                        continue;
-                    }
-                    spans.push((start, end, detector));
-                }
+        for (detector, prefix, start) in prefix_matches(line) {
+            if line[..start].chars().next_back().is_some_and(alnum) {
+                continue;
             }
+            let tail_start = start + prefix.len();
+            let run: usize = line[tail_start..]
+                .chars()
+                .take_while(|&c| (detector.charset)(c))
+                .map(char::len_utf8)
+                .sum();
+            let tail = &line[tail_start..tail_start + run];
+            if run < detector.min || detector.max.is_some_and(|max| run != max) || placeholder(tail) {
+                continue;
+            }
+            // Many names start with `sk-` (`sk-image-generation-v2`); a key has a long
+            // random part with a digit in it.
+            let random_part = |part: &str| part.len() >= 16 && part.contains(|c: char| c.is_ascii_digit());
+            if *prefix == "sk-" && !tail.split(['-', '_']).any(random_part) {
+                continue;
+            }
+            let end = tail_start + run;
+            if spans.iter().any(|&(s, e, _)| start < e && s < end) {
+                continue;
+            }
+            spans.push((start, end, detector));
         }
         spans.sort_by_key(|span| span.0);
         for (start, end, detector) in spans {
-            let pair = pairs.iter().find(|pair| pair.start <= start && end <= pair.end);
+            let pair = pairs().iter().find(|pair| pair.start <= start && end <= pair.end);
             let key = pair.map(|pair| pair.key.to_string());
             let replaceable = key
                 .as_deref()
@@ -765,7 +801,7 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
             if hits[first..].iter().any(|hit| start < hit.end && hit.start < end) {
                 continue;
             }
-            let key = pairs
+            let key = pairs()
                 .iter()
                 .find(|pair| pair.start <= start && end <= pair.end)
                 .map(|pair| pair.key.to_string());
@@ -789,7 +825,7 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
         }
 
         if config {
-            for pair in pairs {
+            for pair in pairs() {
                 if !names_a_credential(pair.key) {
                     continue;
                 }
@@ -929,10 +965,14 @@ fn walk(root: &Path, directory: &Path, skip: &[&str], files: &mut BTreeSet<PathB
     }
 }
 
-/// The files git tracks under `root`, relative to it: read from git's index, which is far
-/// faster than walking the folders, and leaves out what `.gitignore` does. `None` outside a
-/// repository.
-fn tracked_files(root: &Path) -> Option<Vec<PathBuf>> {
+/// The agent files git tracks under `root`, relative to it: read from git's index, which is
+/// far faster than walking the folders, and leaves out what `.gitignore` does. The index file
+/// is read directly where it can be, as starting git takes longer than reading it. `None`
+/// outside a repository.
+fn tracked_agent_files(root: &Path) -> Option<Vec<PathBuf>> {
+    if let Some(tracked) = git_index::tracked_files(root, agent_files::is_agent_file) {
+        return Some(tracked.into_iter().map(PathBuf::from).collect());
+    }
     let output = Command::new("git")
         .args(["ls-files", "-z", "--cached"])
         .current_dir(root)
@@ -943,8 +983,9 @@ fn tracked_files(root: &Path) -> Option<Vec<PathBuf>> {
         output
             .stdout
             .split(|&byte| byte == 0)
-            .filter(|name| !name.is_empty())
-            .map(|name| PathBuf::from(String::from_utf8_lossy(name).into_owned()))
+            .filter_map(|name| std::str::from_utf8(name).ok())
+            .filter(|name| !name.is_empty() && agent_files::is_agent_file(name))
+            .map(PathBuf::from)
             .collect()
     })
 }
@@ -954,7 +995,7 @@ fn tracked_files(root: &Path) -> Option<Vec<PathBuf>> {
 /// Outside git, every agent file found walking the folders.
 fn known_files(root: &Path) -> BTreeSet<PathBuf> {
     let mut found = BTreeSet::new();
-    match tracked_files(root) {
+    match tracked_agent_files(root) {
         Some(tracked) => found.extend(tracked),
         None => walk(root, Path::new(""), NOT_AGENT_FOLDERS, &mut found),
     }
@@ -996,20 +1037,60 @@ fn staged_files(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
         .collect())
 }
 
-/// The text of `relative` as it's staged in git: what the next commit gets, which can differ
-/// from the file on disk.
-fn read_staged(root: &Path, relative: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .arg("show")
-        .arg(format!(":./{}", slashed(relative)))
+/// `git cat-file --batch` in `root`, for `read_staged`: started before the staged files are
+/// listed, so starting the two git processes overlaps.
+fn start_cat_file(root: &Path) -> std::io::Result<Child> {
+    Command::new("git")
+        .args(["cat-file", "--batch"])
         .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() || output.stdout.len() as u64 > MAX_FILE_SIZE {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
+        .spawn()
+}
+
+/// The text of each of `relatives` as it's staged in git, read by `cat_file`: what the next commit
+/// gets, which can differ from the file on disk. One `git cat-file` for them all, as starting
+/// git once per file is most of a hook's time. `None` for a file that's too big to be agent
+/// configuration, isn't text, or isn't staged.
+fn read_staged(cat_file: std::io::Result<Child>, relatives: &[PathBuf]) -> Vec<Option<String>> {
+    use std::io::{BufRead, Read, Write};
+
+    let Ok(mut child) = cat_file else {
+        return relatives.iter().map(|_| None).collect();
+    };
+    // git reads a name a line, so one with a newline in it can't be asked for.
+    let names: Vec<String> = relatives
+        .iter()
+        .map(|relative| format!(":./{}", slashed(relative).replace('\n', "")))
+        .collect();
+    let mut stdin = child.stdin.take().expect("piped");
+    let writer = std::thread::spawn(move || {
+        for name in names {
+            if writeln!(stdin, "{name}").is_err() {
+                break;
+            }
+        }
+    });
+    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("piped"));
+    let texts = relatives
+        .iter()
+        .map(|_| {
+            let mut header = String::new();
+            stdout.read_line(&mut header).ok()?;
+            // `<object> <type> <size>`, or `<name> missing`.
+            let size: u64 = header.trim_end().rsplit(' ').next()?.parse().ok()?;
+            let mut content = vec![0; usize::try_from(size).ok()? + 1];
+            stdout.read_exact(&mut content).ok()?;
+            content.pop();
+            (size <= MAX_FILE_SIZE)
+                .then(|| String::from_utf8(content).ok())
+                .flatten()
+        })
+        .collect();
+    let _ = writer.join();
+    let _ = child.wait();
+    texts
 }
 
 /// The text of the file at `path`, unless it's too big to be agent configuration.
@@ -1071,8 +1152,48 @@ fn check_local_file(root: &Path, path: &Path, relative: &Path, description: &str
     });
 }
 
+/// The secrets in each of `files`, scanned on every core: a large repository's agent files
+/// are megabytes of text. With `staged`, `texts` holds each file's text as staged in git;
+/// otherwise each file is read from disk. `None` for a file that can't be read or isn't text.
+fn scan_in_parallel(
+    files: &[(PathBuf, PathBuf, PathBuf)],
+    texts: &mut [Option<String>],
+    staged: bool,
+) -> Vec<Option<Vec<Hit>>> {
+    let scan = |(path, _, _): &(PathBuf, PathBuf, PathBuf), text: &mut Option<String>| {
+        let text = if staged { text.take() } else { read_on_disk(path) }?;
+        // A NUL byte near the start is a binary file, such as an image in a skill's folder.
+        if text.as_bytes()[..text.len().min(8192)].contains(&0) {
+            return None;
+        }
+        Some(scan_text(&text, is_config(path)))
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let chunk = files.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .chunks(chunk)
+            .zip(texts.chunks_mut(chunk))
+            .map(|(files, texts)| {
+                scope.spawn(move || {
+                    files
+                        .iter()
+                        .zip(texts)
+                        .map(|(file, text)| scan(file, text))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a scan doesn't panic"))
+            .collect()
+    })
+}
+
 /// Scans the files in `scope` under `root`.
 pub fn scan_files(root: &Path, scope: &Scope) -> Result<ScanResult, String> {
+    let cat_file = matches!(scope, Scope::Staged).then(|| start_cat_file(root));
     // Each file, as opened from here, under the folder it belongs to, and that folder.
     let files: Vec<(PathBuf, PathBuf, PathBuf)> = match scope {
         Scope::Known => known_files(root)
@@ -1090,24 +1211,28 @@ pub fn scan_files(root: &Path, scope: &Scope) -> Result<ScanResult, String> {
             .collect(),
     };
 
+    let staged = cat_file.is_some();
+    let mut texts: Vec<Option<String>> = match cat_file {
+        Some(cat_file) => {
+            let relatives: Vec<PathBuf> = files.iter().map(|(_, relative, _)| relative.clone()).collect();
+            read_staged(cat_file, &relatives)
+        }
+        None => files.iter().map(|_| None).collect(),
+    };
+    let scans = scan_in_parallel(&files, &mut texts, staged);
+
     let mut check = ScanResult::default();
-    for (path, relative_path, root) in files {
+    for ((path, relative_path, root), hits) in files.into_iter().zip(scans) {
         let root = root.as_path();
         let local = agent_files::personal_file(&slashed(&relative_path));
         if let Some(description) = local {
             check_local_file(root, &path, &relative_path, description, &mut check);
         }
-        let text = match scope {
-            Scope::Staged => read_staged(root, &relative_path),
-            Scope::Known | Scope::Files(_) => read_on_disk(&path),
-        };
-        // A NUL byte near the start is a binary file, such as an image in a skill's folder.
-        let Some(text) = text.filter(|text| !text.as_bytes()[..text.len().min(8192)].contains(&0)) else {
+        let Some(hits) = hits else {
             continue;
         };
         check.files += 1;
         let harness = Harness::of_mcp_file(&slashed(&relative_path));
-        let hits = scan_text(&text, is_config(&path));
         // Asked once per file with a finding: it runs git.
         let ignored = !hits.is_empty() && ignored_by_git(root, &relative_path);
         for hit in hits {

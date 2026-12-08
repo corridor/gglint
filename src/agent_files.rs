@@ -6,7 +6,6 @@
 //! config file gets a row here too. The MCP config files of the agents `gglint mcp` compares
 //! come from their own table and count as root files.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::harness::{HARNESSES, Harness};
@@ -341,32 +340,48 @@ pub const AGENT_FILES: &[AgentFiles] = &[
     },
 ];
 
-/// The table, indexed for a few hash lookups a path.
+/// The table, sorted for binary search: cheaper than hashing every path of a large
+/// repository, as most comparisons end at the first byte.
 struct Lookup {
-    anywhere: HashSet<&'static str>,
-    root: HashSet<&'static str>,
+    anywhere: Vec<&'static str>,
+    root: Vec<&'static str>,
     /// Folders by their first path component.
-    folders: HashMap<&'static str, Vec<&'static Folder>>,
+    folders: Vec<(&'static str, Vec<&'static Folder>)>,
 }
 
 fn lookup() -> &'static Lookup {
     static LOOKUP: OnceLock<Lookup> = OnceLock::new();
     LOOKUP.get_or_init(|| {
-        let mut lookup = Lookup {
-            anywhere: HashSet::new(),
-            root: HashSet::new(),
-            folders: HashMap::new(),
+        let sorted = |items: &mut Vec<&'static str>| {
+            items.sort_unstable();
+            items.dedup();
         };
-        lookup.root.extend(root_files());
-        for agent in AGENT_FILES {
-            lookup.anywhere.extend(agent.anywhere);
-            for folder in agent.folders {
-                let first = folder.path.split('/').next().unwrap_or(folder.path);
-                lookup.folders.entry(first).or_default().push(folder);
+        let mut anywhere: Vec<&str> = anywhere_names().collect();
+        let mut root: Vec<&str> = root_files().collect();
+        sorted(&mut anywhere);
+        sorted(&mut root);
+        let mut folders: Vec<(&str, Vec<&Folder>)> = Vec::new();
+        for folder in AGENT_FILES.iter().flat_map(|agent| agent.folders) {
+            let first = folder.path.split('/').next().unwrap_or(folder.path);
+            match folders.iter_mut().find(|(name, _)| *name == first) {
+                Some((_, list)) => list.push(folder),
+                None => folders.push((first, vec![folder])),
             }
         }
-        lookup
+        folders.sort_unstable_by_key(|(name, _)| *name);
+        Lookup {
+            anywhere,
+            root,
+            folders,
+        }
     })
+}
+
+impl Lookup {
+    fn folders(&self, component: &str) -> Option<&[&'static Folder]> {
+        let index = self.folders.binary_search_by_key(&component, |(name, _)| name).ok()?;
+        Some(&self.folders[index].1)
+    }
 }
 
 /// Every path an agent reads at the root: its root and personal files, and the MCP config
@@ -413,21 +428,35 @@ pub fn folder_paths() -> impl Iterator<Item = (String, bool)> {
 
 /// Whether the file at `components` is below `folder` starting at component `start`.
 fn under(folder: &Folder, components: &[&str], start: usize) -> bool {
-    let path: Vec<&str> = folder.path.split('/').collect();
-    let below = start + path.len();
+    let mut path = folder.path.split('/');
+    let mut below = start;
+    if !path.all(|part| {
+        below += 1;
+        components.get(below - 1) == Some(&part)
+    }) {
+        return false;
+    }
     // The file itself is past the folder (and past a subfolder, when the folder has them).
-    let needed = below + usize::from(!folder.subfolders.is_empty());
-    components.len() > needed
-        && components[start..below] == path[..]
-        && (folder.subfolders.is_empty() || folder.subfolders.contains(&components[below]))
+    match folder.subfolders {
+        [] => components.len() > below,
+        subfolders => components.len() > below + 1 && subfolders.contains(&components[below]),
+    }
 }
 
 /// Whether `relative`, a path from the root written with `/`, is in an agent folder.
 pub fn is_folder_file(relative: &str) -> bool {
     let lookup = lookup();
+    // Most paths have no agent folder in them: find that out without collecting the path.
+    let first = relative
+        .split('/')
+        .enumerate()
+        .find(|(_, component)| lookup.folders(component).is_some());
+    let Some((first, _)) = first else {
+        return false;
+    };
     let components: Vec<&str> = relative.split('/').collect();
-    components.iter().enumerate().any(|(start, component)| {
-        lookup.folders.get(component).is_some_and(|folders| {
+    (first..components.len()).any(|start| {
+        lookup.folders(components[start]).is_some_and(|folders| {
             folders
                 .iter()
                 .any(|folder| (start == 0 || folder.anywhere) && under(folder, &components, start))
@@ -439,7 +468,9 @@ pub fn is_folder_file(relative: &str) -> bool {
 pub fn is_agent_file(relative: &str) -> bool {
     let lookup = lookup();
     let name = relative.rsplit('/').next().unwrap_or(relative);
-    lookup.root.contains(relative) || lookup.anywhere.contains(name) || is_folder_file(relative)
+    lookup.root.binary_search(&relative).is_ok()
+        || lookup.anywhere.binary_search(&name).is_ok()
+        || is_folder_file(relative)
 }
 
 /// What `relative` is, when it's an agent's personal file at the root.

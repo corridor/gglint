@@ -5,6 +5,7 @@
 //! missing from a config file. The `gglint` command (`main.rs`) is a thin layer over it.
 
 pub mod agent_files;
+pub mod git_index;
 pub mod harness;
 pub mod hook;
 pub mod report;
