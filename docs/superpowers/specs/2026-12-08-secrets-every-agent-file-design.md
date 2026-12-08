@@ -97,32 +97,34 @@ and the table disagree, as the version test does now. The agents page
 (`docs/src/content/docs/reference/agents.md`) gets a "files gglint secrets reads" column
 written from the same table, checked by a test.
 
-### Agents added (secrets only unless they already have a row)
+### Agents added and files confirmed (checked 8 Dec 2026)
 
-Confirm every path against the vendor's current documentation before adding it, and drop
-any that the docs do not show:
+Instruction files read at any depth, as their agents load them from subfolders:
+`AGENTS.md`, `AGENTS.override.md` (Codex), `CLAUDE.md`, `CLAUDE.local.md`, `GEMINI.md`,
+`WARP.md`, `.goosehints`. Folders read at any depth: `.claude` (`rules`, `skills`, `agents`,
+`commands`, `hooks`, `output-styles`; not `worktrees`, which holds whole checkouts),
+`.cursor/rules`, `.windsurf/rules`, `.windsurf/workflows`. Everything else counts at the root.
 
-| Agent | Files read |
-|---|---|
-| Windsurf | `.windsurfrules`; `.windsurf/rules/`, `.windsurf/workflows/` |
-| Cline | `.clinerules` as a file or a folder (`.clinerules/workflows/`) |
-| Roo Code | `.roorules`, `.roomodes`; `.roo/` (`rules`, `rules-*`) |
-| Augment | `.augment-guidelines`; `.augment/rules/` |
-| Goose | `.goosehints` at any depth |
-| Aider | `.aider.conf.yml` (can hold API keys), `CONVENTIONS.md` |
-| Warp | `WARP.md` at any depth |
-| Amazon Q | `.amazonq/rules/`, `.amazonq/cli-agents/` |
-| JetBrains AI Assistant | `.aiassistant/rules/` |
-| Tabnine | `.tabnine/guidelines/` |
-| OpenHands | `.openhands/microagents/`, `.openhands_instructions` |
-| Firebase Studio | `.idx/airules.md` |
+| Agent | Files read | Source |
+|---|---|---|
+| Claude Code | adds `.claude/rules`, `.claude/skills`, `.claude/hooks`, `.claude/output-styles` | [code.claude.com, .claude directory](https://code.claude.com/docs/en/claude-directory.md) |
+| Codex | adds `AGENTS.override.md`, `.agents/skills` | [developers.openai.com, AGENTS.md](https://developers.openai.com/codex/guides/agents-md), [customization](https://developers.openai.com/codex/concepts/customization) |
+| Copilot / VS Code | adds `.github/agents`, `.github/skills`, `.github/chatmodes`; `.agents/skills`, `.claude/skills` | [docs.github.com, add skills](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/customize-cloud-agent/add-skills) |
+| Gemini CLI | `GEMINI.md` at any depth | [geminicli.com, GEMINI.md](https://geminicli.com/docs/cli/gemini-md/) |
+| Kilo Code | adds `.kilo/rules`, `.kilocode/rules` | [kilo.ai, AGENTS.md](https://kilo.ai/docs/agent-behavior/agents-md) |
+| Windsurf | `.windsurfrules`; `.windsurf/rules`, `.windsurf/workflows` at any depth | [docs.windsurf.com, workflows](https://docs.windsurf.com/windsurf/cascade/workflows.md) |
+| Cline | `.clinerules` as a file or a folder (with `workflows`); `.cline/` | [docs.cline.bot, rules](https://docs.cline.bot/features/cline-rules/overview) |
+| Roo Code | `.roomodes`, `.roorules`; `.roo/` (`rules`, `rules-<mode>`) | [docs.roocode.com, custom instructions](https://docs.roocode.com/features/custom-instructions) |
+| Augment | `.augment-guidelines`; `.augment/` | [docs.augmentcode.com, rules](https://docs.augmentcode.com/setup-augment/guidelines) |
+| Goose | `.goosehints` at any depth | [goose docs, goosehints](https://goose-docs.ai/docs/guides/context-engineering/using-goosehints) |
+| Warp | `WARP.md` at any depth | [docs.warp.dev, rules](https://docs.warp.dev/agent-platform/capabilities/rules) |
+| Amazon Q | `.amazonq/` (rules, and its MCP file) | [docs.aws.amazon.com, project rules](https://docs.aws.amazon.com/amazonq/latest/qdeveloper-ug/context-project-rules.html) |
+| JetBrains AI Assistant | `.aiassistant/rules` | [jetbrains.com, project rules](https://www.jetbrains.com/help/ai-assistant/configure-project-rules.html) |
+| OpenHands | `.openhands/` (`microagents`, setup script) | [docs.all-hands.dev, repo microagents](https://docs.all-hands.dev/usage/prompting/microagents-repo) |
+| Aider | `.aider.conf.yml` (can hold API keys) | Aider's config docs |
 
-Existing rows gain what their agents read today and gglint misses, again confirmed against
-the docs: Claude Code `.claude/rules`, `.claude/skills`, `.claude/hooks`,
-`.claude/output-styles`; Codex `AGENTS.override.md`, `.agents/skills`; Cursor nested
-`.cursor/rules`, `.cursor/hooks.json`; Copilot `.github/agents`, `.github/chatmodes`,
-`.github/skills`; Gemini `.gemini/extensions`; Junie `.junie/guidelines.md`; instruction
-files of every agent at any depth.
+Dropped for lack of a doc showing them: Tabnine `.tabnine/guidelines`, Firebase Studio
+`.idx/airules.md`, Aider `CONVENTIONS.md` (read only when configured).
 
 ## Verification
 
