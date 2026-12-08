@@ -731,3 +731,158 @@ fn the_mcp_pre_commit_hook_runs_when_any_mcp_config_file_changes() {
         }
     }
 }
+
+/// The files the review bots found `gglint secrets` passing without reading.
+const NESTED_AGENT_FILES: &[&str] = &[
+    "packages/core/CLAUDE.md",
+    ".claude/rules/x.md",
+    "apps/cli/AGENTS.md",
+    "src/main/daemon/AGENTS.md",
+    ".claude/skills/deploy/run.sh",
+    ".cursor/rules/backend/api.mdc",
+    "packages/AGENTS.md",
+];
+
+/// A git repository with a token in each of `files`, committed.
+fn repository_with_tokens(files: &[&str]) -> TempDir {
+    let dir = TempDir::new();
+    git(&dir, &["init", "-q"]);
+    for file in files {
+        dir.write(file, format!("key: {}\n", token()));
+    }
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "x"]);
+    dir
+}
+
+/// The `path:line` of each finding in `lines` output, from `dir`.
+fn places(dir: &TempDir, stdout: &str) -> std::collections::BTreeSet<String> {
+    let prefix = format!("{}/", dir.path().display());
+    stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(|place| place.trim_start_matches(&prefix).trim_start_matches("./"))
+        .map(|place| place.rsplit_once(':').map_or(place, |(path, _)| path).to_string())
+        .collect()
+}
+
+#[test]
+fn finds_secrets_in_nested_agent_files() {
+    let dir = repository_with_tokens(NESTED_AGENT_FILES);
+
+    let (code, stdout) = lines(&dir, &[]);
+
+    assert_eq!(code, Some(1));
+    for file in NESTED_AGENT_FILES {
+        assert!(stdout.contains(&format!("{file}:1:")), "{file} not reported: {stdout}");
+    }
+}
+
+#[test]
+fn the_three_scopes_agree() {
+    let dir = repository_with_tokens(NESTED_AGENT_FILES);
+    for file in NESTED_AGENT_FILES {
+        dir.write(file, format!("key: {}\nmore\n", token()));
+    }
+    git(&dir, &["add", "."]);
+
+    let (_, full) = lines(&dir, &[]);
+    let (_, staged) = lines(&dir, &["--staged"]);
+    let listed = Command::new(env!("CARGO_BIN_EXE_gglint"))
+        .args(["secrets", "--format", "lines"])
+        .args(NESTED_AGENT_FILES)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+
+    assert_eq!(places(&dir, &full).len(), NESTED_AGENT_FILES.len(), "{full}");
+    assert_eq!(
+        places(&dir, &full),
+        places(&dir, &staged),
+        "full: {full}\nstaged: {staged}"
+    );
+    assert_eq!(
+        places(&dir, &full),
+        places(&dir, &listed),
+        "full: {full}\nlisted: {listed}"
+    );
+}
+
+#[test]
+fn skips_binary_files_in_agent_folders() {
+    let logo = format!("PNG\0\0\0key: {}\n", token());
+    let dir = TempDir::new();
+    git(&dir, &["init", "-q"]);
+    dir.write(".claude/skills/x/logo.png", logo);
+    git(&dir, &["add", "."]);
+
+    let (code, stdout) = lines(&dir, &[]);
+
+    assert_eq!(code, Some(0), "{stdout}");
+}
+
+#[test]
+fn scans_a_subfolder_of_a_repository() {
+    let dir = repository_with_tokens(&["packages/web/AGENTS.md", "packages/api/AGENTS.md"]);
+
+    let output = gglint(&[
+        "secrets".as_ref(),
+        "--format".as_ref(),
+        "lines".as_ref(),
+        dir.path().join("packages/web").as_os_str(),
+    ]);
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("packages/web/AGENTS.md:1:"), "{stdout}");
+}
+
+#[test]
+fn reads_paths_with_spaces_and_unicode() {
+    let files = ["docs/my rules/AGENTS.md", "paquetes/añadir/CLAUDE.md"];
+    let dir = repository_with_tokens(&files);
+
+    let (_, stdout) = lines(&dir, &[]);
+
+    for file in files {
+        assert!(stdout.contains(&format!("{file}:1:")), "{file}: {stdout}");
+    }
+}
+
+#[test]
+fn skips_tracked_files_deleted_from_disk() {
+    let dir = repository_with_tokens(&["apps/x/AGENTS.md"]);
+    std::fs::remove_file(dir.path().join("apps/x/AGENTS.md")).unwrap();
+
+    let output = gglint(&["secrets".as_ref(), dir.path().as_os_str()]);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("error"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn walks_without_git_and_does_not_follow_folder_links() {
+    let dir = TempDir::new();
+    dir.write("apps/a/AGENTS.md", format!("key: {}\n", token()));
+    dir.write("apps/a/.cursor/rules/style.md", "be kind\n");
+    std::os::unix::fs::symlink("..", dir.path().join("apps/a/.cursor/rules/loop")).unwrap();
+
+    let (code, stdout) = lines(&dir, &[]);
+
+    assert_eq!(code, Some(1));
+    assert!(stdout.contains("apps/a/AGENTS.md:1:"), "{stdout}");
+}
+
+#[test]
+fn finds_an_untracked_root_agent_file() {
+    let dir = TempDir::new();
+    git(&dir, &["init", "-q"]);
+    dir.write(".claude/settings.local.json", LOCAL_SETTINGS);
+
+    let (_, stdout) = lines(&dir, &[]);
+
+    assert!(stdout.contains(".claude/settings.local.json"), "{stdout}");
+}

@@ -867,82 +867,107 @@ fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// Whether a file in one of the agents' directories is a kind gglint reads.
-fn wanted_in_directory(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|extension| extension.to_str()),
-        Some("md" | "mdc" | "json" | "toml" | "hook" | "yaml" | "yml")
-    )
-}
-
 /// Whether `relative`, a path under the root, is one of the agent files gglint reads.
 fn is_agent_file(relative: &Path) -> bool {
     agent_files::is_agent_file(&slashed(relative))
 }
 
-/// The agent files at fixed paths from the root: root files, and files named anywhere.
-fn root_candidates() -> impl Iterator<Item = &'static str> {
-    agent_files::root_files().chain(
-        agent_files::AGENT_FILES
-            .iter()
-            .flat_map(|agent| agent.anywhere.iter().copied()),
-    )
-}
-
-/// The agent folders at the root.
-fn root_folders() -> impl Iterator<Item = String> {
-    agent_files::folder_paths().map(|(path, _)| path)
-}
-
 /// Where an agent file named by its path belongs: the folder it's in and its path under that
-/// folder, read from the end of the path, so `/repo/.cursor/mcp.json` is `.cursor/mcp.json` in
-/// `/repo`. `None` for any other file, as a hook tool such as lint-staged passes every file.
+/// folder. A path under the current directory is taken from there, as a hook runs at the top
+/// of the repository; any other is read from its end, the shortest tail that's an agent file,
+/// so `/repo/.cursor/mcp.json` is `.cursor/mcp.json` in `/repo`. `None` for any other file, as
+/// a hook tool such as lint-staged passes every file.
 fn agent_file_in(path: &Path) -> Option<(PathBuf, PathBuf)> {
-    let text = slashed(path);
-    let split = |relative: &str| {
-        let base = match text.strip_suffix(relative)? {
-            "" => ".",
-            rest => rest.strip_suffix('/')?,
-        };
-        Some((
-            PathBuf::from(if base.is_empty() { "/" } else { base }),
-            PathBuf::from(relative),
-        ))
+    let current = std::env::current_dir().ok();
+    let from_here = match &current {
+        Some(current) if path.is_absolute() => path.strip_prefix(current).ok(),
+        _ if path.is_relative() => Some(path),
+        _ => None,
     };
-    root_candidates().find_map(split).or_else(|| {
-        let name = path.file_name()?.to_str()?;
-        if !wanted_in_directory(path) {
-            return None;
-        }
-        root_folders().find_map(|directory| split(&format!("{directory}/{name}")))
+    if let Some(relative) = from_here.filter(|relative| is_agent_file(relative)) {
+        return Some((PathBuf::from("."), relative.to_path_buf()));
+    }
+    let components: Vec<_> = path.components().collect();
+    (1..=components.len()).find_map(|length| {
+        let split = components.len() - length;
+        let relative: PathBuf = components[split..].iter().collect();
+        is_agent_file(&relative).then(|| {
+            let base: PathBuf = components[..split].iter().collect();
+            (
+                if base.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    base
+                },
+                relative,
+            )
+        })
     })
 }
 
-/// The agent files that exist under `root`, relative to it.
-fn known_files(root: &Path) -> BTreeSet<PathBuf> {
-    let mut files = BTreeSet::new();
-    for candidate in root_candidates() {
-        if root.join(candidate).is_file() {
-            files.insert(PathBuf::from(candidate));
-        }
-    }
-    for directory in root_folders() {
-        let Ok(entries) = std::fs::read_dir(root.join(&directory)) else {
+/// Folders a repository keeps others' code or build output in, skipped by the walk outside git.
+const NOT_AGENT_FOLDERS: &[&str] = &[".git", "node_modules", "target", "vendor", "dist", "build"];
+
+/// The files under `directory`, relative to `root`, at any depth, without following links to
+/// folders. `skip` folders aren't entered.
+fn walk(root: &Path, directory: &Path, skip: &[&str], files: &mut BTreeSet<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
             continue;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Named with `/` on every system, as the agent table names files: a path joined
-            // with `\` on Windows wouldn't match them, or print the same.
-            if path.is_file()
-                && wanted_in_directory(&path)
-                && let Some(name) = path.file_name().and_then(|name| name.to_str())
-            {
-                files.insert(PathBuf::from(format!("{directory}/{name}")));
+        let relative = directory.join(entry.file_name());
+        if kind.is_dir() {
+            if !skip.iter().any(|name| entry.file_name() == *name) {
+                walk(root, &relative, skip, files);
             }
+        } else {
+            files.insert(relative);
         }
     }
-    files
+}
+
+/// The files git tracks under `root`, relative to it: read from git's index, which is far
+/// faster than walking the folders, and leaves out what `.gitignore` does. `None` outside a
+/// repository.
+fn tracked_files(root: &Path) -> Option<Vec<PathBuf>> {
+    let output = Command::new("git")
+        .args(["ls-files", "-z", "--cached"])
+        .current_dir(root)
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then(|| {
+        output
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| PathBuf::from(String::from_utf8_lossy(name).into_owned()))
+            .collect()
+    })
+}
+
+/// The agent files that exist under `root`, relative to it: the ones git tracks, at any depth,
+/// and every agent file at the root, tracked or not, as a personal file is meant not to be.
+/// Outside git, every agent file found walking the folders.
+fn known_files(root: &Path) -> BTreeSet<PathBuf> {
+    let mut found = BTreeSet::new();
+    match tracked_files(root) {
+        Some(tracked) => found.extend(tracked),
+        None => walk(root, Path::new(""), NOT_AGENT_FOLDERS, &mut found),
+    }
+    found.extend(
+        agent_files::root_files()
+            .chain(agent_files::anywhere_names())
+            .map(PathBuf::from),
+    );
+    for (folder, _) in agent_files::folder_paths() {
+        walk(root, Path::new(&folder), &[], &mut found);
+    }
+    found.retain(|relative| is_agent_file(relative) && root.join(relative).is_file());
+    found
 }
 
 /// The files with changes staged in git, relative to `root`, which can be below the top of
@@ -1076,7 +1101,8 @@ pub fn scan_files(root: &Path, scope: &Scope) -> Result<ScanResult, String> {
             Scope::Staged => read_staged(root, &relative_path),
             Scope::Known | Scope::Files(_) => read_on_disk(&path),
         };
-        let Some(text) = text else {
+        // A NUL byte near the start is a binary file, such as an image in a skill's folder.
+        let Some(text) = text.filter(|text| !text.as_bytes()[..text.len().min(8192)].contains(&0)) else {
             continue;
         };
         check.files += 1;

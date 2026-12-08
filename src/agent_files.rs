@@ -389,6 +389,11 @@ pub fn root_files() -> impl Iterator<Item = &'static str> {
         )
 }
 
+/// Every file name agents read in any folder.
+pub fn anywhere_names() -> impl Iterator<Item = &'static str> {
+    AGENT_FILES.iter().flat_map(|agent| agent.anywhere.iter().copied())
+}
+
 /// Every folder in the table, as the path its files are under, such as `.claude/rules` or
 /// `.junie`, and whether it counts anywhere.
 pub fn folder_paths() -> impl Iterator<Item = (String, bool)> {
