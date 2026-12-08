@@ -11,8 +11,9 @@ the only other program it calls is git, to see which files are tracked, ignored 
 Codex once on your machine, with its API address pointed at a listener on `127.0.0.1`. The
 request meant for the model is kept and never sent on. The agent's read-only `GET` requests,
 such as its model list, go on to its own API with its own headers, as they would without
-gglint. It reads the agent's session logs to see which skills you've used, and nothing from
-them leaves your machine. `--fix` changes only the agent's user settings file, after asking,
+gglint. It reads the agent's session logs to see which skills you've used, and, for
+`claude-desktop` or `codex-desktop`, what the app sent, and nothing from them leaves your
+machine. `--fix` changes only the agent's user settings file, after asking,
 and keeps a copy of it first.
 
 It never prints a secret. Environment variables and headers are shown by name, and a secret is
