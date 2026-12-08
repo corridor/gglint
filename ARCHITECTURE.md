@@ -31,12 +31,13 @@ and the exit status are the same for all of them.
 | ------------------------ | -------------------------------------------------------------------------------------------- |
 | `src/main.rs`            | The `gglint` command: parses arguments, runs a check, draws the `table` format.              |
 | `src/lib.rs`             | Exposes the modules to the tests.                                                            |
-| `src/harness/agents.rs`  | **Everything gglint knows about each agent, in one table** (`AGENTS`): its MCP files, directory, format, environment-variable syntax, how it writes remote servers and turns servers off, and the settings, rules and personal files `gglint secrets` reads. |
+| `src/harness/agents.rs`  | **Everything gglint knows about each agent, in one table** (`AGENTS`): its MCP files, directory, format, environment-variable syntax, how it writes remote servers and turns servers off |
 | `src/harness/mod.rs`     | The `Harness` enum and `HARNESSES`, in the order agents are reported and fixed.             |
 | `src/harness/mcp.rs`     | Reads each agent's MCP config files, JSON, TOML or YAML, into `McpConfig`s and `McpServer`s. Parses only: nothing is started, fetched or expanded. |
 | `src/harness/compare.rs` | Matches servers across agents, by name and then by what they run, and finds the `missing-server`, `missing-config`, `different-server` and `renamed-server` problems. |
 | `src/harness/fix.rs`     | `--fix`: writes each server in each agent's format, editing JSON with `jsonc-parser` and TOML with `toml_edit` so comments and formatting are kept. |
-| `src/secrets.rs`         | `gglint secrets`: which files are agent files, the token formats, the names that hold credentials, commands, URLs, placeholders, and the fixes. Never keeps or prints a secret's value. |
+| `src/agent_files.rs`     | **Every file each agent reads from a repository, in one table** (`AGENT_FILES`), for `gglint secrets`, agents without MCP support included, and `is_agent_file`, the one test of whether a path is one. The pre-commit pattern and the docs tables are checked against it. |
+| `src/secrets.rs`         | `gglint secrets`: listing the agent files (git's index, the root, or a walk outside git), the token formats, the names that hold credentials, commands, URLs, placeholders, and the fixes. Never keeps or prints a secret's value. |
 | `src/report.rs`          | `Diagnostic` and `Severity`, the `lines`, `github`, `sarif` and `markdown` formats, colours, and the exit status. |
 | `src/hook.rs`            | `gglint hook`: detects husky, git, pre-commit, lefthook or lint-staged, and installs or prints the hook. In a repository with a `package.json`, adds `@gglint/cli` to the dev dependencies with its package manager, and the hook runs that copy. |
 | `npm/`                   | The npm package `@gglint/cli`: `gglint.js` runs the program from the platform's optional dependency, and `build.py` builds the packages from the release's wheels. |
@@ -54,8 +55,9 @@ and the exit status are the same for all of them.
   secret, the key it's under and where it is.
 - **`--fix` never removes a server**, and running it twice changes nothing. `tests/corpus.rs`
   checks this against real repositories.
-- **Fast.** Each agent's files are at fixed paths, so nothing is searched for.
-  `tests/latency.rs` holds `gglint mcp` to its time budget.
+- **Fast.** `gglint mcp` reads files at fixed paths, so nothing is searched for.
+  `gglint secrets` lists files from git's index instead of walking the folders.
+  `tests/latency.rs` holds both to their time budgets.
 
 ## Common changes
 
@@ -66,8 +68,9 @@ and the exit status are the same for all of them.
    its config files, directory, format and environment-variable syntax.
 3. If its format is new, teach `mcp.rs` to read it and `fix.rs` to write it.
 4. Add tests to `tests/agents.rs`: reading its file, and `--fix` writing it.
-5. In the same row, list the files `gglint secrets` reads for it: its settings, rules and
-   personal files. Test them in `tests/secrets.rs`.
+5. Give it a row in `AGENT_FILES` in `src/agent_files.rs`: the files and folders
+   `gglint secrets` reads for it. `cargo test` then prints the new pre-commit pattern to paste
+   and checks the README and docs tables.
 6. Add it to the *Supported agents* and *Files it reads* tables in `README.md`
    (`tests/readme.rs` checks the first) and in `docs/src/content/docs/reference/agents.md`, to
    the pre-commit hooks' `files` patterns in `.pre-commit-hooks.yaml`, and to `CHANGELOG.md`.

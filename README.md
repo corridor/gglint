@@ -67,8 +67,9 @@ hover:
 - **Personal files stay personal.** Committing `.claude/settings.local.json`,
   `CLAUDE.local.md`, another agent's personal settings, or an agent's login or `.env` file
   fails the check, whatever is in it.
-- **Fast and read-only by default.** `mcp` and `secrets` read a few files at fixed paths and
-  typically finish in under a millisecond. They never start a server or download anything.
+- **Fast and read-only by default.** `mcp` reads a few files at fixed paths and typically
+  finishes in under a millisecond; `secrets` takes the list of files from git's index and
+  stays well under 100 ms on a large monorepo. They never start a server or download anything.
 - **Built for CI.** It exits with status 1 when it finds a problem, prints annotations for a
   pull request or a SARIF log, and runs as a [GitHub Action](#github-action).
 
