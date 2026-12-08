@@ -27,6 +27,12 @@ All notable changes to gglint are recorded in this file. The format follows
 - Examples in agent skills aren't reported as secrets: text cut short with `...`, a token of
   under 16 characters after `Bearer ` or `Token `, and a list of credential names. A password
   written out is still reported, whatever it looks like.
+- Code and data in agent skills aren't reported as secrets either: an option a script defines
+  (`parser.add_argument("--password", required=True)`), `process.env.API_KEY!`, a template such
+  as `{{password}}`, a date, a `*_ref` field, a design token, a type name such as
+  `Ed25519PrivateKey`, and a password in a URL for `example.com` or a `.test` host. A line
+  marked for another secret scanner, with `pragma: allowlist secret`, `gitleaks:allow` or
+  `trufflehog:ignore`, is skipped.
 - The walk of agent folders skips the dependencies a skill installs inside them, such as
   `node_modules` and `.venv`.
 

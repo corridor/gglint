@@ -227,7 +227,7 @@ const SENSITIVE_PAIRS: &[(&str, &str)] = &[
 /// `bearer_token_env_var = "GITHUB_TOKEN"`, `tokenFile`.
 const REFERENCE_WORDS: &[&str] = &[
     "env", "var", "vars", "file", "path", "url", "uri", "endpoint", "header", "headers", "name", "type", "helper",
-    "command", "cmd",
+    "command", "cmd", "ref",
 ];
 
 /// Keys under which an agent reads a command, arguments or a URL, where it writes an
@@ -320,6 +320,8 @@ fn command_value(line: &str, at: usize) -> Option<(usize, usize)> {
 /// Whether `value` is code or the name of a variable rather than a secret: a call or an
 /// index, a dotted name such as `process.env.KEY`, or a name such as `MY_TOKEN`.
 fn looks_like_code(value: &str) -> bool {
+    // TypeScript's `process.env.KEY!` and a negation, `!!creds.token`, are code too.
+    let value = value.trim_matches('!');
     let identifier = |part: &str| {
         (1..=24).contains(&part.len())
             && part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -340,8 +342,10 @@ fn names_a_variable(value: &str) -> bool {
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Whether `value` names a file rather than being a secret: `./key.json`, `/etc/creds.json`.
+/// Whether `value` names a file rather than being a secret: `./key.json`, `/etc/creds.json`,
+/// or `@/run/token`, as curl and vault read a value from a file.
 fn looks_like_path(value: &str) -> bool {
+    let value = value.strip_prefix('@').unwrap_or(value);
     let extension = value.rsplit_once('.').is_some_and(|(_, extension)| {
         (2..=5).contains(&extension.len()) && extension.chars().all(|c| c.is_ascii_alphanumeric())
     });
@@ -351,13 +355,52 @@ fn looks_like_path(value: &str) -> bool {
         || value.contains('/') && extension
 }
 
+/// Whether `part` of a value is random, as the body of a key is: 16 characters or more, with a
+/// digit.
+fn random(part: &str) -> bool {
+    part.len() >= 16 && part.contains(|c: char| c.is_ascii_digit())
+}
+
+/// Whether `value`, written under `name`, is something other than a credential, though it
+/// looks like one: a URL, whose password is read on its own; an email address, as of a key's
+/// owner; a date, as of when a password was set; the name of an option or a CSS variable, `--ly-h1-xl`; or words that repeat the
+/// name, a type or placeholder named for the credential: `Ed25519PrivateKey` under
+/// `private_key`, `base64-api-key` under `api_key`.
+fn something_else(name: &str, value: &str) -> bool {
+    let date = value.len() >= 10
+        && value.bytes().take(10).enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        });
+    // The name's words and a couple more; a key's random body makes many words, or a long one.
+    let (name_words, value_words) = (words(name), words(value));
+    let repeats_name = value_words.len() <= name_words.len() + 2
+        && !value_words.iter().any(|word| random(word))
+        && name_words.iter().all(|word| value_words.contains(word));
+    let email = value.split_once('@').is_some_and(|(user, host)| {
+        !user.is_empty()
+            && user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+            && host.rsplit_once('.').is_some_and(|(domain, top)| {
+                !domain.is_empty()
+                    && domain
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                    && top.len() >= 2
+                    && top.chars().all(|c| c.is_ascii_alphabetic())
+            })
+    });
+    value.contains("://") || email || date || value.starts_with("--") || repeats_name
+}
+
 /// Whether `value` has a digit or a symbol other than the `-`, `_` and `.` that join words.
 /// Commands and the prose around them are full of words and names (`Ownership`,
-/// `publicAccessToken`, `app-reader`); a secret almost always has one.
+/// `publicAccessToken`, `app-reader`, `database/creds/readonly`); a secret almost always has one.
 fn beyond_words(value: &str) -> bool {
     value
         .chars()
-        .any(|c| c.is_ascii_digit() || !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+        .any(|c| c.is_ascii_digit() || !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.' | '/'))
 }
 
 /// The secrets written into command lines in `line`, as the byte range of each and the name
@@ -386,6 +429,7 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
             && beyond_words(value)
             && !looks_like_code(value)
             && !looks_like_path(value)
+            && !something_else(name, value)
         {
             found.push((start, end, name.to_string()));
         }
@@ -453,6 +497,11 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
                     continue;
                 }
                 at += 1;
+                // Every argument in a list is a string: `"--password", required=True` is code.
+                at += spaces(&line[at..]);
+                if !line[at..].starts_with(['"', '\'', '\\']) {
+                    continue;
+                }
             } else if spaces(&line[at..]) == 0 {
                 continue;
             }
@@ -507,10 +556,14 @@ fn placeholder(text: &str) -> bool {
 
 /// Whether `value`, the text that would be the secret, is read from elsewhere in one of the
 /// agents' syntaxes instead: `${NAME}`, `${env:NAME}`, `${{ secrets.NAME }}`, `{env:NAME}`,
-/// `{file:path}`, or `$NAME`, `$(command)` and `%NAME%` at its start. A `$` further in is part
-/// of the text, as passwords have them.
+/// `{file:path}`, or `$NAME`, `$(command)` and `%NAME%` at its start; or filled in by a
+/// template, `{{password}}`. A `$` further in is part of the text, as passwords have them.
 fn is_reference(value: &str) -> bool {
-    value.contains("${") || value.contains("{env:") || value.contains("{file:") || value.starts_with(['$', '%'])
+    value.contains("${")
+        || value.contains("{{")
+        || value.contains("{env:")
+        || value.contains("{file:")
+        || value.starts_with(['$', '%'])
 }
 
 /// The fewest characters in a token after `Bearer ` or `Token `: those are generated, so a
@@ -640,6 +693,22 @@ fn env_name(key: &str, fallback: &str) -> String {
 /// Hosts that are this machine: a password for one is a local setup, not a secret.
 const LOCAL_HOSTS: &[&str] = &["localhost", "127.0.0.1", "0.0.0.0", "[::1]"];
 
+/// Whether `host` is kept for examples, where no one runs a server: `example.com`, `.org` and
+/// `.net`, and names ending in `.example`, `.test` or `.invalid` (RFC 2606).
+fn is_example_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    [
+        "example.com",
+        "example.org",
+        "example.net",
+        "example",
+        "test",
+        "invalid",
+    ]
+    .iter()
+    .any(|name| host == *name || host.ends_with(&format!(".{name}")))
+}
+
 /// Words that stand in for the password in an example URL.
 const FILLER_PASSWORDS: &[&str] = &["password", "pass", "passwd", "pwd", "pw", "secret"];
 
@@ -675,13 +744,16 @@ fn url_passwords(line: &str) -> Vec<(usize, usize)> {
         let Some((user, password)) = authority[..at].split_once(':') else {
             continue;
         };
-        let host = &authority[at + 1..];
-        let host = match host.find(']') {
-            Some(close) if host.starts_with('[') => &host[..=close],
-            _ => host.split(':').next().unwrap_or(host),
+        // An IPv6 host is in brackets, `[::1]`, where a `]` doesn't end the URL.
+        let after = &rest[at + 1..];
+        let host = match after.find(']') {
+            Some(close) if after.starts_with('[') => &after[..=close],
+            _ => authority[at + 1..].split(':').next().unwrap_or_default(),
         };
         if password == user
+            || host.is_empty()
             || LOCAL_HOSTS.contains(&host.to_ascii_lowercase().as_str())
+            || is_example_host(host)
             || FILLER_PASSWORDS.contains(&password.to_ascii_lowercase().as_str())
             || is_reference(password)
             || placeholder(password)
@@ -745,10 +817,17 @@ fn prefix_matches(line: &str) -> Vec<(&'static Detector, &'static &'static str, 
         .collect()
 }
 
+/// Comments that mark a line as allowed to hold what looks like a secret, in other secret
+/// scanners: detect-secrets, gitleaks and TruffleHog.
+const ALLOWED_MARKERS: &[&str] = &["pragma: allowlist secret", "gitleaks:allow", "trufflehog:ignore"];
+
 fn scan_text(text: &str, config: bool) -> Vec<Hit> {
     let mut hits = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let number = index + 1;
+        if ALLOWED_MARKERS.iter().any(|marker| line.contains(marker)) {
+            continue;
+        }
         // Most lines need no pairs: they're read only for a line with a finding, or of a config file.
         let line_pairs = std::cell::OnceCell::new();
         let pairs = || line_pairs.get_or_init(|| pairs(line));
@@ -772,8 +851,7 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
             }
             // Many names start with `sk-` (`sk-image-generation-v2`); a key has a long
             // random part with a digit in it.
-            let random_part = |part: &str| part.len() >= 16 && part.contains(|c: char| c.is_ascii_digit());
-            if *prefix == "sk-" && !tail.split(['-', '_']).any(random_part) {
+            if *prefix == "sk-" && !tail.split(['-', '_']).any(random) {
                 continue;
             }
             let end = tail_start + run;
@@ -807,10 +885,15 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
         }
 
         // A key's first line, `-----BEGIN RSA PRIVATE KEY-----`, not a mention of one such as
-        // `-----BEGIN ... PRIVATE KEY-----`.
+        // `-----BEGIN ... PRIVATE KEY-----`. The key goes on in the next line or after a `\n` in a
+        // string, where a mention in a table or in backticks has more text after it.
         if let Some(start) = line.find("-----BEGIN ")
-            && let Some((label, _)) = line[start + "-----BEGIN ".len()..].split_once("PRIVATE KEY-----")
+            && let Some((label, rest)) = line[start + "-----BEGIN ".len()..].split_once("PRIVATE KEY-----")
             && label.chars().all(|c| c.is_ascii_uppercase() || c == ' ')
+            && (rest.starts_with("\\n")
+                || rest
+                    .trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '+'))
+                    .is_empty())
         {
             hits.push(Hit {
                 line: number,
@@ -877,7 +960,7 @@ fn scan_text(text: &str, config: bool) -> Vec<Hit> {
                 // The credential is what's judged, as in a command line: `Bearer $TOKEN` reads
                 // the environment as surely as `$TOKEN` does.
                 if is_reference(credential)
-                    || credential.starts_with("http")
+                    || something_else(pair.key, credential)
                     || looks_like_path(credential)
                     || names_a_variable(credential)
                     || placeholder(credential)
@@ -1560,6 +1643,8 @@ mod tests {
             (format!("AIza{}", fake(35)), "Google API key"),
             (format!("glpat-{}", fake(20)), "GitLab token"),
             ("-----BEGIN RSA PRIVATE KEY-----".to_string(), "private key"),
+            ("'-----BEGIN EC PRIVATE KEY-----',".to_string(), "private key"),
+            ("\"-----BEGIN PRIVATE KEY-----\\nMIIEvQ\"".to_string(), "private key"),
         ];
         for (text, kind) in cases {
             let hits = scan_text(&format!("key: {text}"), false);
@@ -1588,16 +1673,19 @@ mod tests {
                 true,
             ),
             ("\"DATABASE_URL\": \"mysql://root:Pr0dDbPass2024@db/app\"", true),
-            (
-                "Connect with mongodb+srv://app:Pr0dDbPass2024@cluster0.example.net/db",
-                false,
-            ),
         ] {
             let hits = scan_text(line, config);
             assert_eq!(hits.len(), 1, "{line}");
             assert_eq!(&line[hits[0].start..hits[0].end], "Pr0dDbPass2024", "{line}");
             assert_eq!(hits[0].rule, "inline-credential");
         }
+        // In prose too. Put together here, so that a secret scanner reading this file doesn't
+        // report it as a real one.
+        let password = ["Kq7abc", "123vXp"].concat();
+        let line = format!("Connect with mongodb+srv://app:{password}@cluster0.k2x9q.mongodb.net/db");
+        let hits = scan_text(&line, false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(line[hits[0].start..hits[0].end], password);
     }
 
     #[test]
@@ -1618,6 +1706,8 @@ mod tests {
             "postgresql://admin:{env:DB_PASSWORD}@db/app",
             "postgresql://postgres:Dev12345@localhost:5432/dev",
             "postgresql://postgres:Dev12345@127.0.0.1/dev",
+            "postgresql://postgres:Dev12345@[::1]:5432/dev",
+            "postgresql://postgres:Dev12345@",
             "postgresql://user:password@db.example.com/app",
             "postgresql://username:<password>@host/db",
             "postgresql://user:your-password@host/db",
@@ -1632,6 +1722,12 @@ mod tests {
                 scan_text(&format!("\"DATABASE_URL\": \"{url}\""), true).is_empty(),
                 "{url}"
             );
+        }
+        // A host kept for examples, where no one runs a server.
+        let password = ["sup3r", "-s3cret"].concat();
+        for host in ["db.example.com:25060", "api.staging.example.org", "db.app.test"] {
+            let url = format!("postgres://myuser:{password}@{host}/app");
+            assert!(scan_text(&url, false).is_empty(), "{url}");
         }
     }
 
@@ -1699,6 +1795,51 @@ mod tests {
         }
         // In Markdown, from a real repository. In a config file it's a value under `token`.
         assert!(scan_text("token: \"use-public-token\",", false).is_empty());
+    }
+
+    #[test]
+    fn leaves_code_and_settings_about_credentials_alone() {
+        // From agent skills in real repositories: code that names a credential or reads one,
+        // a template, a date, a design token and a type, under a credential's name.
+        for line in [
+            "    parser.add_argument(\"--password\", required=True, help=\"Domain user password\")",
+            "    parser.add_argument(\"--api-key\", default=URLSCAN_API_KEY)",
+            "    print(\"[!] Set VAULT_TOKEN env var or use --token\", file=sys.stderr)",
+            "      webhookSecret: process.env.RESEND_WEBHOOK_SECRET!,",
+            "      clientSecret: intent.client_secret!,",
+            "    hasApiToken: !!creds.apiToken,",
+            "def sign_data(data: bytes, private_key: Ed25519PrivateKey) -> bytes:",
+            "    api_key=\"base64-api-key\",",
+            "- azure-mgmt-authorization: https://pypi.org/project/azure-mgmt-authorization/",
+            "  token_reviewer_jwt=@/var/run/secrets/kubernetes.io/serviceaccount/token \\",
+            "  connection_url=\"postgresql://{{username}}:{{password}}@db.corp.local:5432/app\" \\",
+            "    connection_url=f\"postgresql://{{{{username}}}}:{{{{password}}}}@\"",
+            "    domain=\"corp.local\", password_last_set=\"2022-06-15T10:00:00\",",
+            "gpg --armor --export-secret-keys ci-signing@company.com > signing-key.priv",
+            "    vault.hashicorp.com/agent-inject-secret-db-creds: \"database/creds/readonly\"",
+            "| Private Key | `-----BEGIN PRIVATE KEY-----` | PEM format |",
+        ] {
+            assert!(scan_text(line, false).is_empty(), "{line}");
+        }
+        for line in [
+            "        \"authorization_ref\": \"AUTH-ANALYSIS-OFFLINE-01\",",
+            "    \"token\": \"--ly-h1-xl\",",
+            "    \"token_expires_at\": \"2026-01-20T14:00:00Z\",",
+        ] {
+            assert!(scan_text(line, true).is_empty(), "{line}");
+        }
+        // A token that starts with its name's word is still one.
+        let line = format!("\"secret\": \"secret_{}\"", fake(43));
+        assert_eq!(scan_text(&line, true).len(), 1);
+    }
+
+    #[test]
+    fn a_line_marked_as_allowed_is_left_alone() {
+        let line = format!("    password: \"{}\",", ["Zx9abc", "123Qw7Lm"].concat());
+        assert_eq!(scan_text(&line, false).len(), 1);
+        for marker in ["// pragma: allowlist secret", "# gitleaks:allow", "# trufflehog:ignore"] {
+            assert!(scan_text(&format!("{line} {marker}"), false).is_empty(), "{marker}");
+        }
     }
 
     #[test]
