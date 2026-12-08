@@ -53,7 +53,9 @@ to read an environment variable in that spot, gglint tells you what to use inste
 ## What it skips
 
 To avoid false alarms, it ignores placeholders like `your-token-here`, references like
-`${GITHUB_TOKEN}`, passwords shorter than 8 characters, and passwords in commands that have no
-digit or symbol. It doesn't scan the rest of your code or your git history; regular secret
+`${GITHUB_TOKEN}` or `{{password}}`, passwords shorter than 8 characters, passwords in commands
+that have no digit or symbol, code such as `process.env.API_KEY!`, and passwords in URLs for
+`localhost` or `example.com`. A line marked for another secret scanner, with
+`pragma: allowlist secret`, `gitleaks:allow` or `trufflehog:ignore`, is skipped too. It doesn't scan the rest of your code or your git history; regular secret
 scanners already do that. Run over 441 public repositories set up for coding agents, it found 7
 secrets and 21 committed `.claude/settings.local.json` files, with no false alarms.
