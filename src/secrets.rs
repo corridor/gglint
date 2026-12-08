@@ -223,11 +223,12 @@ const SENSITIVE_PAIRS: &[(&str, &str)] = &[
     ("auth", "key"),
 ];
 
-/// Words that say the value names or locates a credential instead of being one:
-/// `bearer_token_env_var = "GITHUB_TOKEN"`, `tokenFile`.
+/// Words that say the value names or locates a credential, or sets how one is handled,
+/// instead of being one: `bearer_token_env_var = "GITHUB_TOKEN"`, `tokenFile`,
+/// `SKIP_CREDENTIAL_OVERWRITE`.
 const REFERENCE_WORDS: &[&str] = &[
     "env", "var", "vars", "file", "path", "url", "uri", "endpoint", "header", "headers", "name", "type", "helper",
-    "command", "cmd",
+    "command", "cmd", "skip", "enable", "disable",
 ];
 
 /// Keys under which an agent reads a command, arguments or a URL, where it writes an
@@ -464,11 +465,13 @@ fn command_secrets(line: &str) -> Vec<(usize, usize, String)> {
     found
 }
 
-/// Text that stands in for a secret in documentation and templates.
+/// Text that stands in for a secret in documentation and templates: one with a marker such as
+/// `your` or `abc123`, or a word for a credential with digits, `token123`.
 fn placeholder(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let distinct: BTreeSet<char> = text.chars().collect();
     distinct.len() < 5
+        || SENSITIVE_WORDS.contains(&lower.trim_end_matches(|c: char| c.is_ascii_digit()))
         || [
             "your",
             "example",
@@ -483,6 +486,7 @@ fn placeholder(text: &str) -> bool {
             "replace",
             "<",
             "1234567890",
+            "abc123",
         ]
         .iter()
         .any(|marker| lower.contains(marker))
@@ -1456,6 +1460,23 @@ mod tests {
         ] {
             assert!(scan_text(text, true).is_empty(), "{text}");
         }
+    }
+
+    #[test]
+    fn leaves_examples_in_agent_skills_alone() {
+        // From skills in real repositories: placeholders and a setting named for credentials.
+        for text in [
+            "Authorization: Bearer cal_live_abc123xyz...",
+            "  -H \"Authorization: Bearer cal_live_abc123xyz789\" \\",
+            "   export CAL_API_KEY=\"cal_live_abc123...\"",
+            "  -H \"Authorization: Bearer token123\" \\",
+            "export DB_PASSWORD=password123",
+            " * @example `N8N_SKIP_CREDENTIAL_OVERWRITE=zohoOAuth2Api,salesforceOAuth2Api`",
+        ] {
+            assert!(scan_text(text, false).is_empty(), "{text}");
+        }
+        // A password written out is still one.
+        assert_eq!(scan_text("N8N_EVAL_PASSWORD=PlaywrightTest123", false).len(), 1);
     }
 
     #[test]
