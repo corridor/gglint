@@ -747,9 +747,17 @@ fn slim_command(args: &[String]) -> ExitCode {
         }
     }
     let home = slim::home();
-    // As your settings are now: the session it's from may be older than a `--fix`.
+    // The skills list: for the app, the one its session sent; for the command, your latest
+    // session's, which has the app's own skills too. Less those turned off since, as the session
+    // may be older than a `--fix`.
     let listed = (agent == slim::Agent::Claude)
-        .then(|| slim::usage::latest_claude_skills(&home))
+        .then(|| {
+            if desktop {
+                slim::parts::skills_text(&body)
+            } else {
+                slim::usage::latest_claude_skills(&home)
+            }
+        })
         .flatten()
         .map(|listed| {
             let hidden = slim::fix::claude_hidden(&slim::claude_settings());

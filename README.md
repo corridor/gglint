@@ -294,7 +294,8 @@ The Claude and ChatGPT apps send more than their agent's command does: each adds
 instructions of its own. `gglint slim claude-desktop` and `gglint slim codex-desktop` show
 what the app sends, from the first request of your latest session in it, which the agent
 records in its session log. An MCP server counts as yours when a run of the agent's command,
-with only your settings, starts it too; the rest are the app's.
+with only your settings, starts it too, or when it's one of your claude.ai connectors; the rest
+are the app's.
 
 | Option      | Effect                                                                                     |
 | ----------- | ------------------------------------------------------------------------------------------ |

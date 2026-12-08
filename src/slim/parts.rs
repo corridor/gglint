@@ -132,6 +132,16 @@ impl Breakdown {
     }
 }
 
+/// The text in a Claude Code request that holds its skills list.
+pub fn skills_text(body: &Value) -> Option<String> {
+    body.get("messages")?
+        .as_array()?
+        .iter()
+        .flat_map(blocks)
+        .map(|block| text_of(&block))
+        .find(|text| skill_list(text).is_some())
+}
+
 /// `text`, a Claude Code skills list, without the skills in `names`: what it lists once
 /// they're turned off.
 pub fn without_skills(text: &str, names: &[&str]) -> String {

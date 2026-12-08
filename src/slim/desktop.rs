@@ -35,6 +35,28 @@ impl Agent {
             Agent::Codex => "\"originator\":\"Codex Desktop\"",
         }
     }
+
+    /// How a subagent's log is marked: a session writes one for each subagent it starts, with
+    /// the app's marker too.
+    fn subagent_marker(self) -> &'static str {
+        match self {
+            Agent::Claude => "\"isSidechain\":true",
+            Agent::Codex => "\"thread_source\":\"subagent\"",
+        }
+    }
+}
+
+/// Whether the first lines of a log are those of a session `agent`'s app started, not of one
+/// of its subagents.
+fn from_app<'a>(agent: Agent, head: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut from_app = false;
+    for line in head {
+        if line.contains(agent.subagent_marker()) {
+            return false;
+        }
+        from_app |= line.contains(agent.app_marker());
+    }
+    from_app
 }
 
 /// The first request of the newest session `agent`'s app started in `dir`, or anywhere if it
@@ -68,20 +90,13 @@ pub fn latest_request(agent: Agent, dir: &Path) -> Result<(Value, PathBuf), Stri
 /// read, where both are written.
 fn peek(agent: Agent, log: &Path) -> Option<PathBuf> {
     let file = std::fs::File::open(log).ok()?;
-    let (mut from_app, mut cwd) = (false, None);
-    for line in BufReader::new(file).lines().take(40) {
-        let line = line.ok()?;
-        from_app |= line.contains(agent.app_marker());
-        if cwd.is_none() && line.contains("\"cwd\":") {
-            cwd = serde_json::from_str::<Value>(&line)
-                .ok()
-                .and_then(|entry| find_cwd(&entry).map(PathBuf::from));
-        }
-        if from_app && cwd.is_some() {
-            return cwd;
-        }
+    let head: Vec<String> = BufReader::new(file).lines().take(40).map_while(Result::ok).collect();
+    if !from_app(agent, head.iter().map(String::as_str)) {
+        return None;
     }
-    None
+    head.iter()
+        .filter(|line| line.contains("\"cwd\":"))
+        .find_map(|line| find_cwd(&serde_json::from_str(line).ok()?).map(PathBuf::from))
 }
 
 /// The first `cwd` in a log entry: at its top for Claude Code, in its `payload` for Codex.
@@ -94,7 +109,7 @@ fn find_cwd(entry: &Value) -> Option<&str> {
 
 /// The first request of the session in `log`, if `agent`'s app started it.
 pub fn first_request(agent: Agent, log: &str) -> Option<Value> {
-    if !log.lines().take(40).any(|line| line.contains(agent.app_marker())) {
+    if !from_app(agent, log.lines().take(40)) {
         return None;
     }
     match agent {
@@ -175,9 +190,11 @@ fn codex_request(log: &str) -> Option<Value> {
 }
 
 /// Counts the MCP servers in `app` that aren't in `yours`, a run of the agent's command with
-/// only your settings, as the app's own.
+/// only your settings, as the app's own. Your claude.ai connectors stay yours: the Claude app
+/// names each by its id, and the run, not signed in to claude.ai, doesn't start them.
 pub fn move_app_servers(app: &mut Breakdown, yours: &Breakdown) {
-    let is_yours = |name: &str| yours.items.iter().any(|i| i.kind == Kind::Mcp && i.name == name);
+    let is_yours =
+        |name: &str| is_connector_id(name) || yours.items.iter().any(|i| i.kind == Kind::Mcp && i.name == name);
     let chars: usize = app
         .items
         .iter()
@@ -186,4 +203,12 @@ pub fn move_app_servers(app: &mut Breakdown, yours: &Breakdown) {
         .sum();
     app.items.retain(|i| i.kind != Kind::Mcp || is_yours(&i.name));
     app.move_chars(Kind::Mcp, Kind::AgentTools, chars);
+}
+
+/// A claude.ai connector's name in the Claude app: an id such as
+/// `1a59c906-04da-521d-bda7-7f71b9f9e01c`.
+fn is_connector_id(name: &str) -> bool {
+    let groups: Vec<&str> = name.split('-').collect();
+    groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups.iter().all(|g| g.chars().all(|c| c.is_ascii_hexdigit()))
 }

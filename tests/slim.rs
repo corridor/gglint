@@ -608,3 +608,50 @@ fn mcp_servers_only_the_app_starts_count_as_the_apps() {
     assert!(servers(&app).is_empty());
     assert_eq!(app.size(Kind::Mcp), 0);
 }
+
+#[test]
+fn a_subagents_log_is_not_a_session_of_the_app() {
+    use gglint::slim::desktop::first_request;
+    // Claude Code marks each line of a subagent's log; Codex, its rollout's first line.
+    let claude = claude_app_log("claude-desktop").replace(
+        "\"entrypoint\":\"claude-desktop\"",
+        "\"isSidechain\":true,\"entrypoint\":\"claude-desktop\"",
+    );
+    assert!(first_request(Agent::Claude, &claude).is_none());
+    let codex = codex_app_log("Codex Desktop").replace(
+        "\"originator\":\"Codex Desktop\"",
+        "\"thread_source\":\"subagent\",\"originator\":\"Codex Desktop\"",
+    );
+    assert!(first_request(Agent::Codex, &codex).is_none());
+}
+
+#[test]
+fn your_claude_ai_connectors_stay_yours_in_the_app() {
+    use gglint::slim::desktop::move_app_servers;
+    // The app names a connector by its id; a run of `claude`, not signed in, never starts it.
+    let mut app = split(&json!({ "tools": [
+        { "name": "mcp__1a59c906-04da-521d-bda7-7f71b9f9e01c__create", "description": "Make a doc" },
+        { "name": "mcp__ccd_turn__wrap_up", "description": "The app's own" }
+    ]}));
+    move_app_servers(&mut app, &split(&json!({ "tools": [] })));
+    let servers: Vec<&str> = app
+        .items
+        .iter()
+        .filter(|i| i.kind == Kind::Mcp)
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(servers, ["1a59c906-04da-521d-bda7-7f71b9f9e01c"]);
+}
+
+#[test]
+fn the_skills_list_a_request_sent_is_found_in_it() {
+    use gglint::slim::parts::skills_text;
+    let listing = "<system-reminder>\nThe following skills are available for use with the Skill tool:\n\n- app-skill: Does things\n</system-reminder>";
+    let body = json!({ "messages": [{ "role": "user", "content": [
+        { "type": "text", "text": "<system-reminder>\nContents of /repo/CLAUDE.md (project):\n\nBe brief.\n</system-reminder>" },
+        { "type": "text", "text": listing },
+        { "type": "text", "text": "ok" }
+    ]}]});
+    assert_eq!(skills_text(&body).as_deref(), Some(listing));
+    assert!(skills_text(&json!({ "messages": [] })).is_none());
+}

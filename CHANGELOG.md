@@ -12,7 +12,7 @@ All notable changes to gglint are recorded in this file. The format follows
   tab and the ChatGPT app's Codex send before your prompt, with the tools and instructions each
   app adds. gglint rebuilds the first request of your latest session in the app from the
   agent's session log, and counts an MCP server as the app's when a run of the agent's
-  command, with only your settings, doesn't start it.
+  command, with only your settings, doesn't start it. Your claude.ai connectors stay yours.
 
 ### Fixed
 
