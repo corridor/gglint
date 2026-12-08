@@ -4,7 +4,10 @@ All notable changes to gglint are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and gglint follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-08
+
+`gglint slim claude-desktop` and `gglint slim codex-desktop` show what the Claude and ChatGPT
+apps send before your prompt, with the tools and instructions each app adds.
 
 ### Added
 
@@ -323,6 +326,7 @@ First release.
 - Wheels for Linux (x86_64 and aarch64, glibc and musl), macOS (Intel and Apple silicon) and
   Windows (x64 and ARM64).
 
+[0.7.0]: https://github.com/corridor/gglint/releases/tag/v0.7.0
 [0.6.0]: https://github.com/corridor/gglint/releases/tag/v0.6.0
 [0.5.1]: https://github.com/corridor/gglint/releases/tag/v0.5.1
 [0.5.0]: https://github.com/corridor/gglint/releases/tag/v0.5.0

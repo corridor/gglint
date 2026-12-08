@@ -26,7 +26,7 @@ comment that it updates on every push, and the check fails until they're fixed. 
 reports. It never changes your files. Pull requests from forks can't post the comment, but they
 still get the notes and the failing check.
 
-`@v1` always runs the latest release. Pin `@v0.6.0` if you'd rather update on your own schedule.
+`@v1` always runs the latest release. Pin `@v0.7.0` if you'd rather update on your own schedule.
 
 ## Options
 
@@ -53,6 +53,6 @@ On another CI, run gglint directly. `--format github` gives GitHub-style annotat
 [other formats](/gglint/reference/output-formats/) are available:
 
 ```yaml
-- run: uvx gglint@0.6.0 mcp --format github
-- run: uvx gglint@0.6.0 secrets --format github
+- run: uvx gglint@0.7.0 mcp --format github
+- run: uvx gglint@0.7.0 secrets --format github
 ```
