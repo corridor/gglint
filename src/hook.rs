@@ -299,8 +299,9 @@ fn script_lines(runner: Runner, with_mcp: bool) -> String {
     lines
 }
 
-/// Adds the gglint commands to the hook script at `path`, creating it if need be.
-fn write_script(path: &Path, runner: Runner, with_mcp: bool, shebang: bool) -> Result<Outcome, String> {
+/// Adds `lines`, gglint's commands, to the hook script at `path`, after a comment that says
+/// what they're for, creating it if need be.
+fn write_script(path: &Path, comment: &str, lines: &str, shebang: bool) -> Result<Outcome, String> {
     let existing = std::fs::read_to_string(path).ok();
     if existing.as_deref().is_some_and(|text| text.contains("gglint")) {
         return Ok(Outcome::AlreadyThere(path.to_path_buf()));
@@ -311,8 +312,7 @@ fn write_script(path: &Path, runner: Runner, with_mcp: bool, shebang: bool) -> R
         None if shebang => "#!/bin/sh\n".to_string(),
         None => String::new(),
     };
-    text.push_str("# gglint: no secrets in agent config files\n");
-    text.push_str(&script_lines(runner, with_mcp));
+    text.push_str(&format!("# gglint: {comment}\n{lines}"));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| format!("can't create {}: {error}", parent.display()))?;
     }
@@ -349,13 +349,78 @@ fn git_hooks_directory(root: &Path) -> Result<PathBuf, String> {
 /// `runner`. A JavaScript repository's dependency is added first, with `add_dependency`.
 pub fn install(root: &Path, tool: Tool, runner: Runner, with_mcp: bool) -> Result<Outcome, String> {
     match tool {
-        Tool::Husky => write_script(&root.join(".husky/pre-commit"), runner, with_mcp, false),
-        Tool::Git => write_script(&git_hooks_directory(root)?.join("pre-commit"), runner, with_mcp, true),
+        Tool::Husky | Tool::Git => {
+            let (path, shebang) = script_path(root, tool, "pre-commit")?;
+            write_script(&path, SECRETS_COMMENT, &script_lines(runner, with_mcp), shebang)
+        }
         Tool::PreCommit | Tool::Lefthook | Tool::LintStaged => {
             let (file, snippet) = snippet(tool, runner, with_mcp);
             Ok(Outcome::Print { file, snippet })
         }
     }
+}
+
+const SECRETS_COMMENT: &str = "no secrets in agent config files";
+
+/// The script git runs for `hook` with `tool`, and whether a new one needs a shebang: husky
+/// starts its scripts itself.
+fn script_path(root: &Path, tool: Tool, hook: &str) -> Result<(PathBuf, bool), String> {
+    Ok(match tool {
+        Tool::Husky => (root.join(".husky").join(hook), false),
+        _ => (git_hooks_directory(root)?.join(hook), true),
+    })
+}
+
+/// The pre-commit hook that adds the skills an agent used to each commit message.
+pub const SKILLS_HOOK_ID: &str = "gglint-skills-used";
+
+/// The command a `commit-msg` hook runs to add the skills used to the message in `file`.
+fn skills_line(runner: Runner, file: &str) -> String {
+    format!("{}\n", command(runner, &format!("skills-used --add {file}")))
+}
+
+/// The lines for `tool`'s own configuration that run `gglint skills-used` on each commit.
+fn skills_snippet(tool: Tool, runner: Runner) -> (&'static str, String) {
+    match tool {
+        Tool::PreCommit => (
+            ".pre-commit-config.yaml",
+            format!(
+                "default_install_hook_types: [pre-commit, commit-msg]\nrepos:\n  - repo: {PRE_COMMIT_REPOSITORY}\n    rev: v{}\n    hooks:\n      - id: {SKILLS_HOOK_ID}\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        ),
+        Tool::Lefthook => (
+            "lefthook.yml",
+            format!(
+                "commit-msg:\n  commands:\n    {SKILLS_HOOK_ID}:\n      run: {}",
+                skills_line(runner, "{1}")
+            ),
+        ),
+        Tool::Husky | Tool::Git | Tool::LintStaged => (".husky/commit-msg", skills_line(runner, "\"$1\"")),
+    }
+}
+
+/// Sets up a `commit-msg` hook that adds a `Skill-Used:` trailer for each agent skill used to
+/// the commit message. lint-staged runs only before a commit, so its repository gets a plain
+/// git hook.
+pub fn install_skills(root: &Path, tool: Tool, runner: Runner) -> Result<Outcome, String> {
+    match tool {
+        Tool::Husky | Tool::Git | Tool::LintStaged => {
+            let tool = if tool == Tool::Husky { Tool::Husky } else { Tool::Git };
+            let (path, shebang) = script_path(root, tool, "commit-msg")?;
+            let comment = "name the agent skills used, as Skill-Used: lines";
+            write_script(&path, comment, &skills_line(runner, "\"$1\""), shebang)
+        }
+        Tool::PreCommit | Tool::Lefthook => {
+            let (file, snippet) = skills_snippet(tool, runner);
+            Ok(Outcome::Print { file, snippet })
+        }
+    }
+}
+
+/// The lines `install_skills` would add for `tool`, and the file they go in.
+pub fn print_skills(tool: Tool, runner: Runner) -> (&'static str, String) {
+    skills_snippet(tool, runner)
 }
 
 /// The lines `install` would add for `tool`, and the file they go in.
