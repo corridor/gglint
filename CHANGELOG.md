@@ -4,6 +4,16 @@ All notable changes to gglint are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and gglint follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `gglint skills-used` names the agent skills behind a commit: a `Skill-Used: NAME` line for
+  each skill Claude Code or Codex called in the repository since the last commit, read from
+  their session logs. `--add MSG_FILE` adds the lines to a commit message, and
+  `gglint hook --with-skills` sets it up as a `commit-msg` hook. pre-commit users get the
+  `gglint-skills-used` hook.
+
 ## [0.8.0] - 2026-12-15
 
 `gglint secrets` reads every file a coding agent reads from a repository, at any depth, for

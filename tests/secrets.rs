@@ -581,7 +581,7 @@ fn the_hooks_and_the_action_pin_one_release_no_older_than_this_one() {
         .unwrap();
     pins.push(action_pin.trim_matches('"'));
 
-    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.len(), 3);
     assert!(pins.iter().all(|pin| *pin == pins[0]), "{pins:?}");
     assert!(version(pins[0]) >= version(env!("CARGO_PKG_VERSION")), "{pins:?}");
 }
