@@ -4,7 +4,10 @@ All notable changes to gglint are recorded in this file. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and gglint follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-15
+
+`gglint secrets` reads every file a coding agent reads from a repository, at any depth, for
+ten more agents, and stays well under 100 ms on large repositories.
 
 ### Changed
 
@@ -35,6 +38,8 @@ All notable changes to gglint are recorded in this file. The format follows
   `trufflehog:ignore`, is skipped.
 - The walk of agent folders skips the dependencies a skill installs inside them, such as
   `node_modules` and `.venv`.
+- A password in a URL for `[::1]` isn't reported, as one for `localhost` isn't, and a mention
+  of `-----BEGIN PRIVATE KEY-----` in a table or in backticks isn't taken for a key.
 
 ## [0.7.0] - 2026-12-08
 
@@ -358,6 +363,7 @@ First release.
 - Wheels for Linux (x86_64 and aarch64, glibc and musl), macOS (Intel and Apple silicon) and
   Windows (x64 and ARM64).
 
+[0.8.0]: https://github.com/corridor/gglint/releases/tag/v0.8.0
 [0.7.0]: https://github.com/corridor/gglint/releases/tag/v0.7.0
 [0.6.0]: https://github.com/corridor/gglint/releases/tag/v0.6.0
 [0.5.1]: https://github.com/corridor/gglint/releases/tag/v0.5.1
