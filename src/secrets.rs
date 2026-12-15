@@ -1681,11 +1681,11 @@ mod tests {
         }
         // In prose too. Put together here, so that a secret scanner reading this file doesn't
         // report it as a real one.
-        let password = ["Kq7abc", "123vXp"].concat();
-        let line = format!("Connect with mongodb+srv://app:{password}@cluster0.k2x9q.mongodb.net/db");
+        let value = ["Kq7abc", "123vXp"].concat();
+        let line = format!("Connect with mongodb+srv://app:{value}@cluster0.k2x9q.mongodb.net/db");
         let hits = scan_text(&line, false);
         assert_eq!(hits.len(), 1);
-        assert_eq!(line[hits[0].start..hits[0].end], password);
+        assert!(line[hits[0].start..hits[0].end] == value);
     }
 
     #[test]
@@ -1724,10 +1724,10 @@ mod tests {
             );
         }
         // A host kept for examples, where no one runs a server.
-        let password = ["sup3r", "-s3cret"].concat();
+        let value = ["sup3r", "-s3cret"].concat();
         for host in ["db.example.com:25060", "api.staging.example.org", "db.app.test"] {
-            let url = format!("postgres://myuser:{password}@{host}/app");
-            assert!(scan_text(&url, false).is_empty(), "{url}");
+            let url = format!("postgres://myuser:{value}@{host}/app");
+            assert!(scan_text(&url, false).is_empty(), "{host}");
         }
     }
 

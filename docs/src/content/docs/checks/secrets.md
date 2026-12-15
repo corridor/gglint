@@ -58,4 +58,6 @@ that have no digit or symbol, code such as `process.env.API_KEY!`, and passwords
 `localhost` or `example.com`. A line marked for another secret scanner, with
 `pragma: allowlist secret`, `gitleaks:allow` or `trufflehog:ignore`, is skipped too. It doesn't scan the rest of your code or your git history; regular secret
 scanners already do that. Run over 441 public repositories set up for coding agents, it found 7
-secrets and 21 committed `.claude/settings.local.json` files, with no false alarms.
+secrets and 21 committed `.claude/settings.local.json` files. It also reported 68 example
+passwords written out in the docs of agent skills, in 11 of them: it can't tell those from real
+ones.
