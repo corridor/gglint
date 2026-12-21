@@ -130,8 +130,9 @@ jobs:
 gglint mcp [--fix] [--source AGENT] [--format FORMAT] [PATH]
 gglint mcp --servers [PATH]
 gglint secrets [--fix] [--staged] [--format FORMAT] [PATH | FILE...]
-gglint hook [install|print] [--tool NAME] [--with-mcp] [PATH]
+gglint hook [install|print] [--tool NAME] [--with-mcp] [--with-skills] [PATH]
 gglint slim claude|codex[-desktop] [--unused | --fix [--yes] | --restore] [--days N] [PATH]
+gglint skills-used [--add MSG_FILE] [PATH]
 ```
 
 Run `gglint` as `uvx gglint`, `npx @gglint/cli`, `pnpm dlx @gglint/cli` or `bunx @gglint/cli`;
@@ -279,6 +280,27 @@ repos:
 Each release is published there within the hour, and `pre-commit autoupdate` moves to it. In
 any other repository, the hooks of husky, git and lefthook run `uvx gglint@<version>`,
 pinned to the version that wrote them, so uv has to be installed.
+
+### Skills in commit messages
+
+`gglint hook --with-skills` also adds a `commit-msg` hook that names the agent skills behind
+each commit, the way an agent names itself in `Co-Authored-By:`:
+
+```text
+feat(deployment): add a chat guide tab to the code page
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Skill-Used: frontend-design
+```
+
+The hook runs `gglint skills-used --add`, which reads the session logs Claude Code and Codex
+keep on your machine and adds a `Skill-Used:` line for each skill an agent called in this
+repository since the last commit: Claude Code through its `Skill` tool, Codex by reading the
+skill's `SKILL.md`. A plugin's skill is named `plugin:skill`. The agent doesn't need to be
+told anything, a commit you make yourself after an agent's work gets the lines too, and a skill
+already named isn't added twice. The hook never stops a commit. `gglint skills-used` alone
+prints the lines. With pre-commit, add the `gglint-skills-used` hook and
+`default_install_hook_types: [pre-commit, commit-msg]`.
 
 ## What agents send
 

@@ -26,3 +26,11 @@
   language: system
   pass_filenames: false
   files: '^(\.mcp\.json|opencode\.jsonc?|kilo\.jsonc?|\.?crush\.json|\.?crushrc|\.github/mcp\.json|\.vscode/mcp\.json|\.zed/settings\.json|\.(codex|cursor|amp|agents|continue|factory|gemini|junie|kilo|kimi-code|kiro|vibe|qoder|qwen|trae)/.*)$'
+
+- id: gglint-skills-used
+  name: gglint skills-used
+  description: Name the agent skills used for a commit, as Skill-Used lines in its message
+  entry: uvx gglint@0.8.0 skills-used --add
+  language: system
+  stages: [commit-msg]
+  always_run: true

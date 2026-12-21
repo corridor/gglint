@@ -27,7 +27,11 @@ pub fn log_dir(agent: Agent, home: &Path) -> PathBuf {
 
 /// The session logs changed in the last `days` days.
 pub(crate) fn recent_logs(dir: &Path, days: u64) -> Vec<PathBuf> {
-    let since = SystemTime::now() - Duration::from_secs(days * 86_400);
+    logs_changed_since(dir, SystemTime::now() - Duration::from_secs(days * 86_400))
+}
+
+/// The session logs under `dir` changed at `since` or later.
+pub(crate) fn logs_changed_since(dir: &Path, since: SystemTime) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -46,7 +50,7 @@ pub(crate) fn recent_logs(dir: &Path, days: u64) -> Vec<PathBuf> {
 }
 
 /// Whether a log line is the agent calling a tool, rather than text or a tool's output.
-fn is_call(agent: Agent, line: &[u8]) -> bool {
+pub(crate) fn is_call(agent: Agent, line: &[u8]) -> bool {
     let has = |needle: &str| memmem::find(line, needle.as_bytes()).is_some();
     match agent {
         Agent::Codex => {

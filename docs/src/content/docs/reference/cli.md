@@ -7,7 +7,8 @@ description: Every gglint command, option and exit status.
 gglint mcp     [--fix] [--source AGENT] [--format FORMAT] [PATH]
 gglint mcp     --servers [PATH]
 gglint secrets [--fix] [--staged] [--format FORMAT] [PATH | FILE...]
-gglint hook    [install | print] [--tool NAME] [--with-mcp] [PATH]
+gglint hook    [install | print] [--tool NAME] [--with-mcp] [--with-skills] [PATH]
+gglint skills-used [--add MSG_FILE] [PATH]
 gglint slim    claude | codex [--unused | --fix [--yes] | --restore] [--days N] [PATH]
 gglint slim    claude-desktop | codex-desktop [--unused | --fix [--yes] | --restore] [--days N] [PATH]
 ```
@@ -49,6 +50,14 @@ Sets up a check [before every commit](/gglint/guides/pre-commit/).
 | `print`       | Only prints the lines to add                                       |
 | `--tool NAME` | `husky`, `git`, `pre-commit`, `lefthook` or `lint-staged`          |
 | `--with-mcp`  | Also checks MCP servers                                            |
+| `--with-skills` | Also adds a `commit-msg` hook that runs `gglint skills-used --add` |
+
+## `gglint skills-used`
+
+Prints a `Skill-Used: NAME` line for each skill Claude Code or Codex called in this
+repository since the last commit, read from their session logs on your machine. `--add
+MSG_FILE` adds the lines to a commit message instead, as a `commit-msg` hook passes it, and
+always exits with `0`, so it never stops a commit.
 
 ## `gglint slim`
 

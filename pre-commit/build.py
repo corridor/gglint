@@ -73,6 +73,7 @@ needed: not uv, Node or Rust. It runs on Linux, macOS and Windows.
 | ---------------- | --------------------------- | ------------------------------------------- |
 | `gglint-secrets` | `gglint secrets FILE...`    | an agent's config or instruction file       |
 | `gglint-mcp`     | `gglint mcp --format lines` | an agent's MCP config file                  |
+| `gglint-skills-used` | `gglint skills-used --add` | every commit message: adds a `Skill-Used:` line per agent skill used; needs `default_install_hook_types: [pre-commit, commit-msg]` |
 
 Each gglint release is published here within the hour, tagged with its version, and
 `pre-commit autoupdate` moves to the newest. The files are written from gglint's own

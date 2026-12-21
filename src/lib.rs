@@ -10,4 +10,5 @@ pub mod harness;
 pub mod hook;
 pub mod report;
 pub mod secrets;
+pub mod skills_used;
 pub mod slim;

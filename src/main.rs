@@ -6,10 +6,12 @@
 //! gglint mcp --servers [PATH]   list every server
 //! gglint secrets [--fix] [--staged] [--format F] [PATH | FILE...]
 //!                               find secrets written out in agent config files
-//! gglint hook [install|print] [--tool T] [--with-mcp] [PATH]
+//! gglint hook [install|print] [--tool T] [--with-mcp] [--with-skills] [PATH]
 //!                               run gglint before every commit
 //! gglint slim [codex|claude][-desktop] [--days N] [PATH]
 //!                               what an agent sends with every request, and what to cut
+//! gglint skills-used [--add MSG_FILE] [PATH]
+//!                               the agent skills used since the last commit, as trailers
 //! ```
 
 use std::path::Path;
@@ -23,6 +25,7 @@ use gglint::harness::{
 use gglint::hook::{self, Outcome, Runner, TOOLS, Tool};
 use gglint::report::{self, Diagnostic, Paint, Severity, exit_code};
 use gglint::secrets::{Scope, apply_fixes, ignore_local_files, scan_files};
+use gglint::skills_used;
 use gglint::slim;
 
 const USAGE: &str = "\
@@ -43,7 +46,12 @@ Usage:
                                     prints the lines to add. A repository with a package.json
                                     gets gglint as a dev dependency first, with its package
                                     manager. `--tool NAME` picks the tool, `--with-mcp` adds
-                                    the MCP check, `hook print` only prints.
+                                    the MCP check, `--with-skills` a commit-msg hook that
+                                    runs `gglint skills-used`, `hook print` only prints.
+  gglint skills-used [PATH]         the skills Claude Code and Codex used in this repository
+                                    since the last commit, from their session logs, as
+                                    `Skill-Used: NAME` lines; `--add MSG_FILE` adds them to a
+                                    commit message, as a commit-msg hook does
   gglint slim codex [PATH]          how much Codex (or `claude`) sends with every request before
                                     you type anything: its own prompt and tools, and your skills,
                                     MCP servers and rules files, with what you haven't used in
@@ -101,6 +109,7 @@ fn main() -> ExitCode {
         Some("secrets") => scan_command(&args[1..]),
         Some("hook") => hook_command(&args[1..]),
         Some("slim") => slim_command(&args[1..]),
+        Some("skills-used") => skills_used_command(&args[1..]),
         Some("--version" | "-V") => {
             println!("gglint {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
@@ -508,6 +517,7 @@ fn scan_command(args: &[String]) -> ExitCode {
 fn hook_command(args: &[String]) -> ExitCode {
     let mut print_only = false;
     let mut with_mcp = false;
+    let mut with_skills = false;
     let mut tool: Option<Tool> = None;
     let mut path = ".";
     let mut args = args.iter().peekable();
@@ -518,6 +528,10 @@ fn hook_command(args: &[String]) -> ExitCode {
         let name = match arg.as_str() {
             "--with-mcp" => {
                 with_mcp = true;
+                continue;
+            }
+            "--with-skills" => {
+                with_skills = true;
                 continue;
             }
             "--help" | "-h" => {
@@ -571,6 +585,10 @@ fn hook_command(args: &[String]) -> ExitCode {
         }
         let (file, snippet) = hook::print(tool, runner, with_mcp);
         println!("# {} ({file})\n{snippet}", tool.as_str());
+        if with_skills {
+            let (file, snippet) = hook::print_skills(tool, runner);
+            println!("# {} commit-msg ({file})\n{snippet}", tool.as_str());
+        }
         return ExitCode::SUCCESS;
     }
     // Without the dependency, the hook would stop every commit, so it isn't written.
@@ -585,10 +603,27 @@ fn hook_command(args: &[String]) -> ExitCode {
             manager.as_str()
         );
     }
-    match hook::install(root, tool, runner, with_mcp) {
+    let mut code = report_install(hook::install(root, tool, runner, with_mcp), tool, "before each commit");
+    if with_skills {
+        let outcome = hook::install_skills(root, tool, runner);
+        let skills = report_install(
+            outcome,
+            tool,
+            "on each commit message, to add a Skill-Used line per skill",
+        );
+        if skills != ExitCode::SUCCESS {
+            code = skills;
+        }
+    }
+    code
+}
+
+/// Prints what `gglint hook` did to one hook.
+fn report_install(outcome: Result<Outcome, String>, tool: Tool, when: &str) -> ExitCode {
+    match outcome {
         Ok(Outcome::Wrote(file)) => {
             println!(
-                "Added gglint to {}. It runs before each commit ({}).",
+                "Added gglint to {}. It runs {when} ({}).",
                 file.display(),
                 tool.as_str()
             );
@@ -610,6 +645,57 @@ fn hook_command(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `gglint skills-used`: the agent skills used since the last commit, printed as trailers or,
+/// with `--add FILE`, added to a commit message. As a `commit-msg` hook it never stops a
+/// commit: a problem is printed and the message left as it is.
+fn skills_used_command(args: &[String]) -> ExitCode {
+    let mut message: Option<&str> = None;
+    let mut path = ".";
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--add" => match args.next() {
+                Some(file) => message = Some(file),
+                None => {
+                    eprintln!("error: --add takes the commit message file, as git passes it to a commit-msg hook");
+                    return ExitCode::FAILURE;
+                }
+            },
+            "--help" | "-h" => {
+                print!("{}", usage());
+                return ExitCode::SUCCESS;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("error: unknown option {other:?}; see `gglint --help`");
+                return ExitCode::FAILURE;
+            }
+            other => path = other,
+        }
+    }
+    let root = match skills_used::repository_root(Path::new(path)) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return if message.is_some() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+    };
+    let skills = skills_used::skills_used(&root, &slim::home(), skills_used::last_commit_time(&root));
+    let Some(file) = message else {
+        for skill in &skills {
+            println!("{}: {skill}", skills_used::TRAILER);
+        }
+        return ExitCode::SUCCESS;
+    };
+    if let Err(error) = skills_used::add_trailers(&root, Path::new(file), &skills) {
+        eprintln!("gglint skills-used: {error}; the commit message is unchanged");
+    }
+    ExitCode::SUCCESS
 }
 
 /// `gglint slim`: what an agent sends with every request, and what of it you could cut.
