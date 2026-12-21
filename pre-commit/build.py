@@ -11,7 +11,7 @@ than `uvx gglint@VERSION`. pre-commit is a Python program, so a machine that run
 nothing else.
 
 gglint-pre-commit publishes each release itself: a workflow there looks for gglint's newest
-version on PyPI every half hour, runs this script from that version's tag, commits what it
+version on PyPI once a day, runs this script from that version's tag, commits what it
 writes and tags the commit vVERSION, the `rev` a `.pre-commit-config.yaml` names.
 """
 
